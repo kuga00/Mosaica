@@ -27,8 +27,8 @@ repository の中で書きます。
 ここから先は、メンテナと、この repository で作業する AI のアシスタント向け
 です。要るのは Git と、`global.json` が指す版の .NET SDK（CI は 10.0.404）
 です。下の手順は、Windows でも Linux でも、どのシェルでも同じに動き、ほかに
-入れるものはありません。`eng/` のいくつかの道具（デスクトップの起動と描画の
-確かめ、縦書きの表を作り直すスクリプト）は、まだ PowerShell を使います。
+入れるものはありません。`eng/` のデスクトップの起動と描画の確かめだけは、
+まだ PowerShell を使います。
 
 ### Issue の扱い
 
@@ -70,3 +70,17 @@ dotnet run eng/pack.cs -- <空のフォルダの絶対パス>
 あります。そのあと、ネットにつながずに、作ったパッケージだけで
 小さなアプリを組み立て、公開したときと同じに使えるかを確かめます。どこにも
 送りません。`dotnet run eng/pack.cs -- --help` で使い方が出ます。
+
+### 縦書きの表を作り直す
+
+`src/Mosaica.Rendering/VerticalTextTables.g.cs` は Unicode のデータから作る
+ファイルで、手で書き換えません。作り直すときは、repository のいちばん上で
+次を実行します。
+
+```
+dotnet run eng/update-vertical-text-tables.cs
+```
+
+Unicode のデータのファイルを 3 つ取ってきて、道具に書いてある SHA-256 の値と
+照らし合わせ、ファイルを書きます。新しい版の Unicode に移すときは、道具の中の
+版とハッシュの値を書き換えます。

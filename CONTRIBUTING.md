@@ -27,9 +27,8 @@ Please do not include:
 This part is for the maintainer and for the AI assistants that work on this
 repository. You need Git and the .NET SDK that `global.json` names (the
 continuous integration uses 10.0.404). The steps below work the same way on
-Windows and Linux, in any shell, with nothing else installed. A few tools in
-`eng/` still use PowerShell: the desktop startup and rendering checks, and
-the script that rebuilds the vertical text tables.
+Windows and Linux, in any shell, with nothing else installed. Only the
+desktop startup and rendering checks in `eng/` still use PowerShell.
 
 ### Issues
 
@@ -72,3 +71,17 @@ packages into that folder. It may first download the packages Mosaica depends
 on. It then builds a small app from the new packages alone, offline, to check
 that they work as published. Nothing is uploaded.
 `dotnet run eng/pack.cs -- --help` shows the options.
+
+### Rebuilding the vertical text tables
+
+`src/Mosaica.Rendering/VerticalTextTables.g.cs` is made from the Unicode data
+and should not be edited by hand. To make it again, run from the repository
+root:
+
+```
+dotnet run eng/update-vertical-text-tables.cs
+```
+
+It downloads three Unicode data files, checks them against the SHA-256 hashes
+written in the tool, and writes the file. Moving to a newer Unicode version
+means changing the version and the hashes in the tool.

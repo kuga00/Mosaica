@@ -95,7 +95,7 @@ Map.StyleUri = new Uri("https://tiles.openfreemap.org/styles/liberty");
 [ダウンロードのページ](https://docs.protomaps.com/basemaps/downloads)から取るか、そこで説明している
 `pmtiles extract` で必要な範囲だけを切り出します。ダウンロード先に直接つながず、ファイルは自分で置いてください。
 
-スタイルは [maps.protomaps.com](https://maps.protomaps.com/) の「Get style JSON」で取るか、
+スタイルは [maps.protomaps.com](https://maps.protomaps.com/) の「Get style JSON」で出る JSON をファイルに保存するか、
 [@protomaps/basemaps](https://docs.protomaps.com/basemaps/maplibre) で作ります。そのうえで、次のどちらかにします。
 
 - PMTiles ファイルをスタイルのファイルの隣に置き、ソースを `"url": "pmtiles://world.pmtiles"` と書いて、
@@ -142,7 +142,8 @@ Map.StyleUri = new Uri("https://gsi-cyberjapan.github.io/optimal_bvmap/style/std
 
 スタイルは `pmtiles://` の URL で PMTiles のアーカイブを指せます。代わりに手元のファイルを使うには、
 スタイルを自分で読み込み、その URL をファイルに置き換えます。次の例は PMTiles のアーカイブが 1 つだけのスタイル向けで、
-`pmtiles://` の key をすべて同じファイルに向けます。
+`pmtiles://` の key をすべて同じファイルに向けます。`StyleUri` を設定する代わりに、窓の `Opened` イベントの処理など、
+async のメソッドの中で実行します。
 
 ```csharp
 using Mosaica.Hosting.Skia;
@@ -172,7 +173,8 @@ PMTiles のソースのとき、`MapResourceUri` に渡る key は、`pmtiles://
 
 ## 4. マーカー・線・面を足し、クリックを受ける
 
-図形は、コントロールの `MapModel` である `Map.Map` に足します。
+図形は、コントロールの `MapModel` である `Map.Map` に足します。`using` の行は `MainWindow.axaml.cs` の先頭に、
+ほかはコンストラクターの `InitializeComponent()` のあとに書きます。5 章のコードも同じ場所に書きます。
 
 ```csharp
 using System.Linq;
@@ -210,13 +212,14 @@ model.Clicked += (_, e) =>
 ```csharp
 model.LoadStateChanged += (_, e) =>
 {
-    var failures = string.Join(" / ", e.Failures.Select(f => $"{f.Kind}: {f.Reason}"));
+    var failures = string.Join(" / ", e.Failures.Select(f =>
+        f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
 };
 ```
 
 状態は `Loading`・`Loaded`・`PartiallyLoaded`・`Failed` のどれかです。`PartiallyLoaded` は、地図は出ているが
-欠けているものがある、という意味です。失敗ごとに、何の種類の資源だったかと、分かればどのソースかが入っています。
+欠けているものがある、という意味です。失敗ごとに、何の種類の資源だったかと、分かればどのソース（`SourceId`）かが入っています。
 
 Mosaica は、ラスタ・raster-dem・GeoJSON・画像・動画のソースを描きません。それらと一緒に Mosaica が読めるベクトルの
 ソースもあるスタイルは、未対応のソースとそれを使う層を除いて読み込み、`PartiallyLoaded`（`Source` の失敗）を知らせます。

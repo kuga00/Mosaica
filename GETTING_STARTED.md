@@ -108,7 +108,7 @@ your area with the `pmtiles extract` command described there. Host or keep the
 file yourself instead of linking to the download server.
 
 Get a style from [maps.protomaps.com](https://maps.protomaps.com/) ("Get style
-JSON") or generate one with
+JSON" shows the JSON; save it as a file) or generate one with
 [@protomaps/basemaps](https://docs.protomaps.com/basemaps/maplibre). Then
 either:
 
@@ -168,7 +168,8 @@ offline, keep copies of those too and change the URLs in the style.
 A style can refer to a PMTiles archive with a `pmtiles://` URL. To use a file
 on your disk instead, load the style yourself and map that URL to the file.
 This example is for a style with one PMTiles archive; it sends every
-`pmtiles://` key to the same file:
+`pmtiles://` key to the same file. Run it in an async method, such as a handler
+of the window's `Opened` event, instead of setting `StyleUri`:
 
 ```csharp
 using Mosaica.Hosting.Skia;
@@ -203,7 +204,9 @@ user.
 
 ## 4. Add markers, lines and shapes, and handle clicks
 
-Shapes are added to `Map.Map`, the `MapModel` of the control:
+Shapes are added to `Map.Map`, the `MapModel` of the control. Put the `using`
+lines at the top of `MainWindow.axaml.cs` and the rest in the constructor after
+`InitializeComponent()`; the code in section 5 goes there too:
 
 ```csharp
 using System.Linq;
@@ -241,14 +244,16 @@ on the UI thread, so the handlers can update controls directly.
 ```csharp
 model.LoadStateChanged += (_, e) =>
 {
-    var failures = string.Join(" / ", e.Failures.Select(f => $"{f.Kind}: {f.Reason}"));
+    var failures = string.Join(" / ", e.Failures.Select(f =>
+        f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
 };
 ```
 
 The state is `Loading`, `Loaded`, `PartiallyLoaded` or `Failed`.
 `PartiallyLoaded` means the map is shown but something is missing; each
-failure says what kind of resource it was and, when known, which source.
+failure says what kind of resource it was and, when known, which source
+(`SourceId`).
 
 Mosaica does not draw raster, raster-dem, GeoJSON, image or video sources. A
 style that has them and also has vector sources Mosaica can read loads

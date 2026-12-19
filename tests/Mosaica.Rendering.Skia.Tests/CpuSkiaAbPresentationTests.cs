@@ -2011,7 +2011,7 @@ public sealed class CpuSkiaAbPresentationTests(ITestOutputHelper output)
         public ExistingAbGlyphFactAttribute()
         {
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MOSAICA_REAL_LABEL_PREVIEW_DIR")))
-                Skip = "既存PBF素材をMOSAICA_REAL_LABEL_PREVIEW_DIRで指定してください。";
+                Skip = "Set MOSAICA_REAL_LABEL_PREVIEW_DIR to the folder of the existing PBF glyph files.";
         }
     }
 

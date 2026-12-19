@@ -45,9 +45,9 @@ public class MvtDecoderOptionsTests
         // Defaults must accommodate realistic tiles.
         var options = MvtDecoderOptions.Default;
 
-        Assert.True(options.MaxTileBytes >= 1024 * 1024, "1 MiB のタイルは通るべき。");
-        Assert.True(options.MaxLayers >= 32, "実スタイルは数十レイヤーを使う。");
-        Assert.True(options.MaxFeaturesPerLayer >= 10_000, "密な都市部でも通るべき。");
+        Assert.True(options.MaxTileBytes >= 1024 * 1024, "A 1 MiB tile must be accepted.");
+        Assert.True(options.MaxLayers >= 32, "Real styles use dozens of layers.");
+        Assert.True(options.MaxFeaturesPerLayer >= 10_000, "Dense urban tiles must be accepted.");
     }
 
     [Fact]

@@ -1,5 +1,7 @@
 # Mosaica
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [日本語](README.ja.md)
 
 Mosaica is a vector map control for Avalonia, written in C#. It reads

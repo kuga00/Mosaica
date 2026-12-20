@@ -1,5 +1,7 @@
 # Mosaica
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md)
 
 Mosaica は、C# で書いた Avalonia 用のベクトル地図のコントロールです。

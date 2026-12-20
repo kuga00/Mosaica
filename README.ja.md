@@ -8,7 +8,7 @@ Mosaica は、C# で書いた Avalonia 用のベクトル地図のコントロ�
 [MapLibre のスタイル](https://maplibre.org/maplibre-style-spec/)の JSON を読み、
 HTTP のサーバーや手元の PMTiles ファイルのベクトルタイル（MVT）を SkiaSharp で描きます。
 
-<!-- VIDEO: the README video URL goes here once it has been uploaded. -->
+https://github.com/user-attachments/assets/cccb6d1e-b6c4-40a3-8f61-008ee411d941
 
 地図: [OpenFreeMap](https://openfreemap.org/) の liberty スタイル。
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap

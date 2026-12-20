@@ -8,7 +8,7 @@ Mosaica is a vector map control for Avalonia, written in C#. It reads
 [MapLibre style](https://maplibre.org/maplibre-style-spec/) JSON and draws
 vector tiles (MVT) from HTTP servers or local PMTiles files with SkiaSharp.
 
-<!-- VIDEO: the README video URL goes here once it has been uploaded. -->
+https://github.com/user-attachments/assets/cccb6d1e-b6c4-40a3-8f61-008ee411d941
 
 Map shown: [OpenFreeMap](https://openfreemap.org/) liberty style.
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap

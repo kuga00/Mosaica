@@ -1,6 +1,6 @@
 # Mosaica
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/kuga00/Mosaica/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kuga00/Mosaica/actions/workflows/ci.yml) [![NuGet](https://img.shields.io/nuget/vpre/Mosaica.Avalonia.svg)](https://www.nuget.org/packages/Mosaica.Avalonia) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [日本語](README.ja.md)
 

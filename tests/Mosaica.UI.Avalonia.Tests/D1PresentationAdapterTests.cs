@@ -9748,6 +9748,8 @@ public sealed partial class D1PresentationAdapterTests
         {
             var clock = new InertiaClock();
             var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
+            // Keep colored edges of attribution text from being counted as part of the red line.
+            control.AttributionDisplayMode = AttributionDisplayMode.HostProvided;
             var window = new Window { Width = 64, Height = 64, Content = control };
             window.Show();
             MapModel? model = null;

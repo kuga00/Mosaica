@@ -142,6 +142,7 @@ public sealed class MapModelTests
         Assert.Throws<ArgumentOutOfRangeException>(() => model.SetViewport(default));
         Assert.Same(initial, model.Snapshot);
         await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var before = model.Snapshot;
         var faults = new ConcurrentQueue<MapPresentationFaultedEventArgs>();
         model.PresentationFaulted += (_, args) => faults.Enqueue(args);
@@ -630,6 +631,7 @@ public sealed class MapModelTests
         await using var model = new MapModel(adapter, Camera(), Viewport());
         model.SetContent(content);
         await model.StartAsync();
+        await adapter.ApplyEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var faults = new ConcurrentQueue<MapPresentationFaultedEventArgs>();
         model.PresentationFaulted += (_, args) => faults.Enqueue(args);
         adapter.RequestCamera(new MapCamera(new LngLat(0, 0), 5), 10);

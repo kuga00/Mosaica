@@ -511,7 +511,7 @@ public sealed partial class SessionOverlapPanTests
         await using var fixture = await Fixture.Create(retained: true);
         var session = fixture.Session;
         var context = session.TileLayerContextForTesting!;
-        Check();
+        var previousTiles = Check();
         var original = At(128);
         var metersPerPixel = 2 * WebMercator.WorldExtentMeters / (16384 * 512.0);
         foreach (var delta in new[] { .25, -.75, 0 })
@@ -520,16 +520,25 @@ public sealed partial class SessionOverlapPanTests
                 new WorldXY(original.Camera.CenterWorld.X + delta * metersPerPixel,
                     original.Camera.CenterWorld.Y), 14, 0, Insets.Zero), original.Metrics));
             await fixture.Ready();
-            Check();
+            previousTiles = Check();
             Assert.Equal(2, context.DiagnosticsForTesting.GeneratedImages);
         }
         fixture.ReleaseC.TrySetResult();
         session.SetViewport(At(640));
         await fixture.Ready();
+        var targets = Assert.Single(session.BranchesForTesting).CurrentSubmission.Targets
+            .Select(target => target.Tile).ToHashSet();
+        var retiredTiles = previousTiles.Where(tile => !targets.Contains(tile.Key.Tile)).ToArray();
+        Assert.NotEmpty(retiredTiles);
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (retiredTiles.Any(tile => !tile.IsDisposed))
+                await Task.Delay(10, timeout.Token);
+        }
         Check();
         Assert.Equal((3, 2L * 1024 * 1024), context.DiagnosticsForTesting);
 
-        void Check()
+        SkiaPreparedTile[] Check()
         {
             using var frame = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
             using var geometry = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
@@ -555,6 +564,11 @@ public sealed partial class SessionOverlapPanTests
             using var li = labels.OwnedSurface!.Snapshot();
             using var lp = SKBitmap.FromImage(li);
             Assert.All(lp.Pixels, pixel => Assert.Equal(0, pixel.Alpha));
+            return frame.Items.Select(item =>
+            {
+                using var pin = item.Lease.AcquireDrawPin();
+                return pin.Raw;
+            }).Distinct().ToArray();
         }
     }
 

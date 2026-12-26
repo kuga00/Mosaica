@@ -1388,6 +1388,7 @@ public sealed class HeadlessRenderTests
     public async Task S8c2_A9_PromotionOwnsOneSharedTokenAcrossConcurrentFrameAcquisition()
     {
         await using var fixture = await PermitGateFixture.CreateAsync(featureCount: 2);
+        await WaitUntilAsync(() => fixture.Session.CurrentLinePhaseTokenForTesting is not null);
         fixture.Session.PromoteLinePhaseTokenForTesting(1);
         using var first = await fixture.AcquireFrameAsync();
         Assert.NotNull(first.HostingFrame);

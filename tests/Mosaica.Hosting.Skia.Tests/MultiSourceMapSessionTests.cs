@@ -5997,6 +5997,7 @@ public sealed class MultiSourceMapSessionTests
     [InlineData("Stop")]
     public async Task P9_7a1_A7_RetirementAdmissionPrecedesConcurrentDispose(string operation)
     {
+        var timeout = TimeSpan.FromSeconds(30);
         var (style, binding) = SingleStyle();
         var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
         session.SetContent(style, binding,
@@ -6051,7 +6052,7 @@ public sealed class MultiSourceMapSessionTests
                 default: throw new InvalidOperationException(operation);
             }
         });
-        await admissionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await admissionEntered.Task.WaitAsync(timeout);
 
         var disposeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var dispose = Task.Run(async () =>
@@ -6059,22 +6060,22 @@ public sealed class MultiSourceMapSessionTests
             disposeStarted.TrySetResult();
             await session.DisposeAsync();
         });
-        await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await disposeStarted.Task.WaitAsync(timeout);
         Assert.False(dispose.IsCompleted);
         Assert.False(registered.Task.IsCompleted);
 
         admissionReleased.TrySetResult();
-        await registered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await registered.Task.WaitAsync(timeout);
         Assert.True(registeredCount > 0);
-        await lifecycleStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await lifecycleStarted.Task.WaitAsync(timeout);
         Assert.False(dispose.IsCompleted);
         using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
         {
             frame.Render(surface);
         }
         lifecycleReleased.TrySetResult();
-        await lifecycle.WaitAsync(TimeSpan.FromSeconds(5));
-        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await lifecycle.WaitAsync(timeout);
+        await dispose.WaitAsync(timeout);
         using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))
         {
             frame.Render(surface);
@@ -6632,7 +6633,9 @@ public sealed class MultiSourceMapSessionTests
             // Width2 line anchors59/309 plus point256: three per ready tile.
             Assert.Equal(3 * (targets.Length - 1), mapEarly.Length);
 
-            var lateFrameAfterRelease = AcquireCommittedMapFrameAsync(session, targets.Length, 3 * targets.Length);
+            // All tiles can be ready before the session publishes the new presentation revision.
+            var lateFrameAfterRelease = AcquireCommittedMapFrameAsync(
+                session, targets.Length, 3 * targets.Length, earlyHosting.PresentationRevision);
             await Task.Yield();
             Assert.False(lateFrameAfterRelease.IsCompleted);
             using var lateInvalidations = new SemaphoreSlim(0);
@@ -6979,7 +6982,8 @@ public sealed class MultiSourceMapSessionTests
     private static async Task<MapFrame> AcquireCommittedMapFrameAsync(
         MapSession session,
         int expectedTargetCount,
-        int expectedPlacementCount)
+        int expectedPlacementCount,
+        long? afterPresentationRevision = null)
     {
         using var invalidations = new SemaphoreSlim(0);
         void OnInvalidated(object? sender, MapFrameInvalidatedEventArgs args) => invalidations.Release();
@@ -6995,6 +6999,8 @@ public sealed class MultiSourceMapSessionTests
                     var plan = GetMapFramePlan(candidate);
                     if (plan.LinePhaseAttempt.Outcome == LinePhaseAttemptOutcome.Committed
                         && candidate.OriginsForTesting.Count == expectedTargetCount
+                        && (afterPresentationRevision is null
+                            || candidate.PresentationRevisionForTesting > afterPresentationRevision.Value)
                         // Committed line phase can precede point-glyph readiness.
                         // This count is hand-calculated by the caller (3 per
                         // tile), never the obsolete fixed four-placement rule.

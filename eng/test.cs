@@ -39,7 +39,8 @@ try
         var project = $"Mosaica.{name}.Tests";
         var info = new ProcessStartInfo("dotnet")
         {
-            ArgumentList = { "test", $"tests/{project}/{project}.csproj", "-c", "Release", "--verbosity", "quiet" }
+            ArgumentList = { "test", $"tests/{project}/{project}.csproj", "-c", "Release", "--verbosity", "quiet",
+                "--logger", "console;verbosity=minimal" }
         };
         if (args is ["--results", var directory])
         {

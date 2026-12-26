@@ -9999,7 +9999,7 @@ public sealed partial class D1PresentationAdapterTests
     public Task R0_FrameTraceTogglePreservesRetainedPreviewOutcome(string scenario) =>
         CheckR0_FrameTraceTogglePreservesRetainedPreviewOutcome(scenario);
 
-    // The same-zoom preview sometimes differs at the first pixel of row 192 between trace runs.
+    // This case previously captured an older preview packet on slow runners.
     [Trait("Category", "E2E")]
     [Trait("Category", "SlowRunnerSuspect")]
     [Theory]
@@ -13947,13 +13947,21 @@ public sealed partial class D1PresentationAdapterTests
                                 && control.PanPreviewActiveForTesting && RequestApplied(2) && BlueReady());
                             AssertRedPending(2);
 
+                            bool ShowsCurrentPreview(PresentationPacket packet)
+                            {
+                                using var images = packet.Images.TryAcquire();
+                                return images is not null
+                                    && control.PanPreviewImageForTesting is { } preview
+                                    && ReferenceEquals(images.Value.SourcePreview, preview);
+                            }
+
                             await Eventually(() =>
                             {
                                 using var frame = window.CaptureRenderedFrame();
                                 return control.PanPreviewCompositedIncompleteForTesting > 0
+                                    && control.CompositionPacketForTesting is { } packet && ShowsCurrentPreview(packet)
                                     && (beforeCapture is not null
-                                        || control.CompositionPacketForTesting is { } packet
-                                            && control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision);
+                                        || control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision);
                             });
                             AssertRedPending(2);
                             Assert.Equal(2, control.PanPreviewViewportForTesting!.Camera.Zoom);

@@ -704,20 +704,21 @@ public sealed partial class D1PresentationAdapterTests
                 f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
                 a.Capture(null);
                 Assert.Same(worker, f.Control.SeparatedFrameTaskForTesting);
-                var before = dispatcher.PostCount;
                 release.Set();
                 await Eventually(() => Volatile.Read(ref dispatcher.Pending) is not null);
                 dispatcher.Complete();
                 await worker.WaitAsync(TimeSpan.FromSeconds(5));
-                // Only these two callbacks are held by this dispatcher: the
-                // invalid generation's normal notification and the touch
-                // cancellation continuation. No more input or manual Render.
-                await Eventually(() => dispatcher.PostCount >= before + 2 || Volatile.Read(ref offUi) != 0);
-                Assert.Equal(0, Volatile.Read(ref offUi));
                 Assert.False(f.Control.SeparatedFramePendingForTesting);
+                // Capacity release can post without requesting a redraw. Deliver
+                // callbacks until both redraws arrive without input or manual Render.
                 observe = true;
-                dispatcher.DeliverLate();
+                await Eventually(() =>
+                {
+                    dispatcher.DeliverLate();
+                    return onUiAfterRelease >= 2;
+                });
                 observe = false;
+                Assert.Equal(0, Volatile.Read(ref offUi));
                 Assert.Equal(2, onUiAfterRelease);
             }
             finally

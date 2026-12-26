@@ -1867,9 +1867,7 @@ public sealed partial class D1PresentationAdapterTests
         });
     }
 
-    // The first post-release zoom sometimes draws the pre-zoom row in this test.
     [Trait("Category", "E2E")]
-    [Trait("Category", "SlowRunnerSuspect")]
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
@@ -1972,14 +1970,20 @@ public sealed partial class D1PresentationAdapterTests
                 await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
                 // Independent zoom about visible centre; the preceding 20px pan
                 // must scale once, not disappear or be added a second time.
-                var zoomOperation = submissions.Submit();
-                using var zoomFeature = new InjectedSkiaFeature(320, 320, 1);
-                Assert.True(submissions.Draw(zoomFeature));
-                using var zoomPixels = zoomFeature.Snapshot();
-                var zoomRow = RowWithEligibility(zoomPixels, zoomOperation, "following-zoom");
-                Assert.InRange(zoomRow,
-                    160 + (releasedRow - 160) * Math.Pow(2, 0.25) - 2,
-                    160 + (releasedRow - 160) * Math.Pow(2, 0.25) + 2);
+                var expectedZoomRow = 160 + (releasedRow - 160) * Math.Pow(2, 0.25);
+                var zoomRow = double.NaN;
+                // The last drawn frame stays in place while the worker acquires the zoomed frame.
+                await Eventually(() =>
+                {
+                    var zoomOperation = submissions.Submit();
+                    using var zoomFeature = new InjectedSkiaFeature(320, 320, 1);
+                    Assert.True(submissions.Draw(zoomFeature));
+                    using var zoomPixels = zoomFeature.Snapshot();
+                    zoomRow = RowWithEligibility(zoomPixels, zoomOperation, "following-zoom");
+                    if (Math.Abs(zoomRow - expectedZoomRow) <= 2) return true;
+                    Assert.InRange(zoomRow, releasedRow - 2, releasedRow + 2);
+                    return false;
+                });
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 var downPacket = submissions.Submit();
                 using var downFeature = new InjectedSkiaFeature(320, 320, 1);

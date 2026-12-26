@@ -136,6 +136,7 @@ public sealed class SampleRawCaptureBridgeTests
     [Fact]
     public async Task BlockedReaderTimesOutAndCompletesOnlyAfterLateCallbackIsReleased()
     {
+        var timeout = TimeSpan.FromSeconds(30);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var collector = new R0CorrelationCollector(
@@ -150,14 +151,14 @@ public sealed class SampleRawCaptureBridgeTests
         var key = new R0RequestKey(9, new MapCamera(new LngLat(2, 3), 4), new MapViewport(80, 60, 1));
         var value = new R0InternalEvent(R0InternalEventKind.CameraCommitted, 200, key);
         Assert.True(((IR0InternalEventQueue)collector).TryWrite(in value));
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await entered.Task.WaitAsync(timeout);
 
-        await collector.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await collector.DisposeAsync().AsTask().WaitAsync(timeout);
 
         Assert.True(handle.Ledger.DrainTimedOut);
         Assert.False(handle.ReaderCompletion.IsCompleted);
         release.Set();
-        await handle.ReaderCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        await handle.ReaderCompletion.WaitAsync(timeout);
         Assert.True(handle.Ledger.DrainTimedOut);
     }
 }

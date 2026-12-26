@@ -22,6 +22,7 @@ public sealed partial class MapControl
     // Only a held acquisition participates in CompositionHold's no-op renewal.
     // An ordinary frame may already be waiting for raster capacity.
     private AvaloniaMapPresentationAdapter.AcquisitionRequest? _heldLastRequest;
+    internal Action<AvaloniaMapPresentationAdapter.AcquisitionRequest>? BeforeHeldWorkerAcquisitionForTesting { get; set; }
     internal Action<AdapterFrameCandidate>? OrdinaryCandidateBuiltForTesting { get; set; }
     // The pending-center intent this hold yielded its acquisition to, with the
     // hold generation at that time. If its post ends without a submission, the
@@ -83,7 +84,9 @@ public sealed partial class MapControl
             try
             {
                 if (!work.IsValid) return;
-                var result = work.Adapter.TryAcquireRequestedCandidate(work.Request);
+                BeforeHeldWorkerAcquisitionForTesting?.Invoke(work.Request);
+                var result = work.Adapter.TryAcquireRequestedCandidate(work.Request, out var rejectedBeforeSession);
+                work.RejectedBeforeSession = rejectedBeforeSession;
                 work.Store(result);
                 if (!held && result is not null) OrdinaryCandidateBuiltForTesting?.Invoke(result);
             }
@@ -139,6 +142,10 @@ public sealed partial class MapControl
         UnsubscribeHeldShutdown();
         var result = work.Take();
         if (work.Error is { } error) work.Adapter.RecordRenderStageFault(error);
+        // Apply may have blocked this request before the session saw it. The
+        // same key can be tried again without reissuing a session request.
+        if (work.RejectedBeforeSession && _lastWorkerRequest == work.Request)
+            _lastWorkerRequest = null;
         // A notification between adapter validation and session capture can
         // advance N to N+1. Match the issued sequence, not the one at launch.
         var issuedCurrent = request is { } live && ReferenceEquals(adapter, work.Adapter)

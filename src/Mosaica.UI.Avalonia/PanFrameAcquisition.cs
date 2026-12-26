@@ -37,6 +37,7 @@ public sealed partial class MapControl
         internal long? BufferGeneration { get; } = bufferGeneration;
         internal Task? Task { get; set; }
         internal Exception? Error { get; set; }
+        internal bool RejectedBeforeSession { get; set; }
         internal bool IssuedComplete { get; private set; }
         internal AdapterFrameIdentity? IssuedIdentity { get; private set; }
         internal bool IsValid { get { lock (_gate) return !_invalid; } }

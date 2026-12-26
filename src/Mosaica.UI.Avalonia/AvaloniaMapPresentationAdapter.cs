@@ -1019,14 +1019,18 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal AdapterFrameCandidate? TryAcquireFrameCandidate()
     {
         BeforeSynchronousFrameCandidateAcquisitionForTesting?.Invoke();
-        return AllowFrameCandidateAcquisitionForTesting?.Invoke() == false ? null : AcquireFrameCandidate(null);
+        return AllowFrameCandidateAcquisitionForTesting?.Invoke() == false ? null : AcquireFrameCandidate(null, out _);
     }
 
     internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request)
-        => AcquireFrameCandidate(request);
+        => TryAcquireRequestedCandidate(request, out _);
 
-    private AdapterFrameCandidate? AcquireFrameCandidate(AcquisitionRequest? expectedRequest)
+    internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request, out bool rejectedBeforeSession)
+        => AcquireFrameCandidate(request, out rejectedBeforeSession);
+
+    private AdapterFrameCandidate? AcquireFrameCandidate(AcquisitionRequest? expectedRequest, out bool rejectedBeforeSession)
     {
+        rejectedBeforeSession = false;
         MapSnapshot capturedSnapshot;
         long capturedGeneration;
         long capturedSubmission;
@@ -1036,6 +1040,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 || expectedRequest is not null && (_activeApplyRevision is not null
                     || GetAcquisitionRequest() != expectedRequest))
             {
+                rejectedBeforeSession = true;
                 return null;
             }
             capturedSnapshot = _snapshot;

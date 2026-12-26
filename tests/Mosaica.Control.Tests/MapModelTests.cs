@@ -670,7 +670,7 @@ public sealed class MapModelTests
         await model.StartAsync();
         adapter.RequestCamera(new MapCamera(new LngLat(2, 0), 1), 1);
         Assert.Equal(2, model.Snapshot.Camera.Center.Longitude);
-        await Eventually(() => model.Snapshot.Viewport.Width == 3 && faults.Count >= 2);
+        await Eventually(() => model.Snapshot.Viewport.Width == 3 && faults.Count >= 3);
         Assert.Equal(0, Volatile.Read(ref gateTimeouts));
         Assert.All(faults.GroupBy(fault => fault.Revision), group => Assert.Single(group));
         var before = faults.Count;

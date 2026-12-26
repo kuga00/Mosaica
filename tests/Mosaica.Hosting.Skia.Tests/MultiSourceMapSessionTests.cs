@@ -4275,7 +4275,7 @@ public sealed class MultiSourceMapSessionTests
                 single.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver(), diagnosticSink: sink));
                 single.SetSource(new MixedGeometrySource("a"));
                 single.Start();
-                var frame = await AcquireAsync(single);
+                var frame = await AcquireCompleteSingleSourceParityFrameAsync(single);
                 var singlePlan = (ResolvedLabelFramePlan<SkiaPreparedTile>?)
                     typeof(MapFrame).GetField("_labelPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                         .GetValue(frame);

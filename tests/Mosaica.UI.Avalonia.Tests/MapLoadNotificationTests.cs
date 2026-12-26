@@ -436,6 +436,59 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     [Trait("Category", "E2E")]
     [Fact]
+    public Task OrdinaryWorkerRetriesSameRequestRejectedDuringApply() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { DirectAdapterFramesForTesting = true };
+            var window = TestWindow(map);
+            var entered = new TaskCompletionSource<AvaloniaMapPresentationAdapter.AcquisitionRequest>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timeout = TimeSpan.FromSeconds(5);
+            try
+            {
+                window.Show();
+                var model = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var previous = Assert.IsType<MapSnapshot>(map.AdapterAcceptedSnapshotForTesting);
+                map.BeforeHeldWorkerAcquisitionForTesting = request =>
+                {
+                    if (!ReferenceEquals(request.Snapshot.Content, previous.Content) && entered.TrySetResult(request))
+                        release.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+                };
+                map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321", StringComparison.Ordinal)));
+                await Pump(window, () => entered.Task.IsCompleted);
+                var request = await entered.Task;
+                var worker = Assert.IsAssignableFrom<Task>(map.HeldTaskForTesting);
+                Assert.Same(model.Snapshot, request.Snapshot);
+                Assert.Same(previous, map.AdapterAcceptedSnapshotForTesting);
+                Assert.Equal(request, adapter.GetAcquisitionRequest());
+                var sessionAttempts = 0;
+                adapter.BeforeRequestedFrameForTesting = _ => Interlocked.Increment(ref sessionAttempts);
+                adapter.BeforeApplyOnUiForTesting = snapshot =>
+                {
+                    Assert.Same(request.Snapshot, snapshot);
+                    Assert.Null(adapter.GetAcquisitionRequest());
+                    release.TrySetResult();
+                    worker.WaitAsync(timeout).GetAwaiter().GetResult();
+                    Assert.Equal(0, Volatile.Read(ref sessionAttempts));
+                };
+
+                await adapter.ApplyAsync(request.Snapshot, default);
+                adapter.BeforeApplyOnUiForTesting = null;
+                Assert.Equal(request, adapter.GetAcquisitionRequest());
+                await Pump(window, () => ReferenceEquals(request.Snapshot, map.AdapterAcceptedSnapshotForTesting));
+                Assert.Equal(request.Snapshot.Revision, map.AdapterFrameIdentityForTesting?.SnapshotRevision);
+                Assert.Equal(request.Sequence, map.AdapterFrameIdentityForTesting?.InvalidationSequence);
+                Assert.Equal(1, Volatile.Read(ref sessionAttempts));
+            }
+            finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
     public Task OrdinaryWorkerDisposesSupersededFrameAndBuildsOnlyLatest() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -575,7 +628,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                     Assert.NotSame(issued.Snapshot, latest.Snapshot);
                     Assert.Equal(issued.Identity.SessionGeneration, latest.Generation);
                     Assert.Equal(issued.Identity.SubmissionRevision, latest.Submission);
-                    Assert.Equal(issued.Identity.InvalidationSequence, latest.Sequence);
+                    Assert.True(latest.Sequence >= issued.Identity.InvalidationSequence);
                     Assert.Equal(MapLoadState.Loading, map.LoadState);
                     var previous = release;
                     built = new(TaskCreationOptions.RunContinuationsAsynchronously);

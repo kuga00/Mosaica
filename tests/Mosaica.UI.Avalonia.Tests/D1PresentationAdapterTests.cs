@@ -13925,6 +13925,14 @@ public sealed partial class D1PresentationAdapterTests
                         }
                     }
 
+                    bool ShowsCurrentPreview(PresentationPacket packet)
+                    {
+                        using var images = packet.Images.TryAcquire();
+                        return images is not null
+                            && control.PanPreviewImageForTesting is { } preview
+                            && ReferenceEquals(images.Value.SourcePreview, preview);
+                    }
+
                     switch (scenario)
                     {
                         case "same-zoom-composite":
@@ -13947,14 +13955,6 @@ public sealed partial class D1PresentationAdapterTests
                             await Eventually(() => model.Snapshot.Revision > beforePan
                                 && control.PanPreviewActiveForTesting && RequestApplied(2) && BlueReady());
                             AssertRedPending(2);
-
-                            bool ShowsCurrentPreview(PresentationPacket packet)
-                            {
-                                using var images = packet.Images.TryAcquire();
-                                return images is not null
-                                    && control.PanPreviewImageForTesting is { } preview
-                                    && ReferenceEquals(images.Value.SourcePreview, preview);
-                            }
 
                             await Eventually(() =>
                             {
@@ -14002,6 +14002,12 @@ public sealed partial class D1PresentationAdapterTests
                                 && control.PanPreviewSkippedIncompleteForTesting > skippedBeforeNextZoom);
                             AssertRedPending(2);
                             Assert.Equal(compositesBeforeNextZoom, control.PanPreviewCompositedIncompleteForTesting);
+                            await Eventually(() =>
+                            {
+                                using var frame = window.CaptureRenderedFrame();
+                                return control.CompositionPacketForTesting is { } packet && ShowsCurrentPreview(packet)
+                                    && control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision;
+                            });
                             break;
                         }
                         case "offscreen-current-candidate":

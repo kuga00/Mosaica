@@ -268,6 +268,7 @@ public sealed class MapSessionTests
         });
         session.SetRuntimeBinding(new StyleRuntimeBinding(context, new NoopResolver()));
         session.SetSource(new HeadlessRenderTests.DataSource());
+        var readyMonitorDisposals = session.ReadyMonitorCancellationDisposeCountForTesting;
         session.Start();
 
         var handle = Assert.IsType<TileSnapshotHandle<SkiaPreparedTile>>(session.CurrentHandleForTesting);
@@ -275,6 +276,10 @@ public sealed class MapSessionTests
         {
             Assert.Equal(TileLoadOutcomeKind.Ready, (await handle.WaitForOutcomeAsync(tile)).Kind);
         }
+
+        // Tile outcomes can be ready before the monitor delivers startup invalidations.
+        await WaitForAsync(() => session.ReadyMonitorCancellationDisposeCountForTesting > readyMonitorDisposals,
+            "startup tile invalidations to finish");
 
         var coordinator = Assert.IsType<TileLoadCoordinator<SkiaPreparedTile>>(bridge.CoordinatorObject);
         var before = coordinator.CaptureWorkDiagnostics(handle);

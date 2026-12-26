@@ -7935,7 +7935,9 @@ public sealed class MultiSourceMapSessionTests
                     new StyleRuntimeBinding(context, resolver, diagnosticSink: sink),
                     [new(new CompositeSourceIdentity(Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), "a"), new MixedGeometrySource("a"))]);
                 session.Start();
-                using var frame = await AcquireAsync(session, static candidate => !candidate.IsComplete);
+                var targetCount = session.BranchesForTesting.Sum(branch => branch.CurrentSubmission.Targets.Count);
+                using var frame = await AcquireAsync(session, candidate => !candidate.IsComplete
+                    && candidate.LabelPlanForTesting.PinCountForTesting == targetCount);
                 await resolver.GlyphStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 var plan = frame.LabelPlanForTesting;
                 uint[] pixels;
@@ -7966,7 +7968,7 @@ public sealed class MultiSourceMapSessionTests
                 session.SetRuntimeBinding(new StyleRuntimeBinding(context, resolver, diagnosticSink: sink));
                 session.SetSource(new MixedGeometrySource("a"));
                 session.Start();
-                using var frame = await AcquireAsync(session);
+                using var frame = await AcquireCompleteSingleSourceParityFrameAsync(session);
                 await resolver.GlyphStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 uint[] pixels;
                 using (var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics))

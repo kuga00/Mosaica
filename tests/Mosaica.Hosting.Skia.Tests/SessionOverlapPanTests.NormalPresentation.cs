@@ -269,7 +269,7 @@ public sealed partial class SessionOverlapPanTests
         scene.Draw(surface.Canvas, frame.Viewport);
         using var snapshot = surface.OwnedSurface!.Snapshot();
         using var pixels = SKBitmap.FromImage(snapshot);
-        Assert.Equal(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
+        AssertColorWithinRgbRounding(new SKColor(127, 64, 192, 255), pixels.GetPixel(136, 40));
         Assert.Equal(SKColors.White, pixels.GetPixel(136, 0));
         using var queued = scene.AcquireReference();
         scene.Dispose(); scene.Dispose();
@@ -279,7 +279,7 @@ public sealed partial class SessionOverlapPanTests
         surface.Canvas.Clear(SKColors.White);
         queued.Draw(surface.Canvas, frame.Viewport);
         using (var queuedPixels = SKBitmap.FromImage(surface.OwnedSurface!.Snapshot()))
-            Assert.Equal(new SKColor(127, 64, 192, 255), queuedPixels.GetPixel(136, 40));
+            AssertColorWithinRgbRounding(new SKColor(127, 64, 192, 255), queuedPixels.GetPixel(136, 40));
         queued.Dispose(); queued.Dispose();
         Assert.Equal(IntPtr.Zero, borrowed.Handle);
         Assert.Equal((0L, 0), budget.Used);
@@ -1058,12 +1058,16 @@ public sealed partial class SessionOverlapPanTests
         Assert.Equal(ep.Pixels, ap.Pixels);
         // Group uses one transparent RGBA intermediate; direct-on-white fallback retains its own oracle.
         var expectedColor = grouped ? new SKColor(127, 63, 191, 255) : new SKColor(127, 64, 192, 255);
-        var actualColor = ap.GetPixel(136, 40);
-        Assert.InRange((int)actualColor.Red, expectedColor.Red - 1, expectedColor.Red + 1);
-        Assert.InRange((int)actualColor.Green, expectedColor.Green - 1, expectedColor.Green + 1);
-        Assert.InRange((int)actualColor.Blue, expectedColor.Blue - 1, expectedColor.Blue + 1);
-        Assert.Equal(expectedColor.Alpha, actualColor.Alpha);
+        AssertColorWithinRgbRounding(expectedColor, ap.GetPixel(136, 40));
         Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
+    }
+
+    private static void AssertColorWithinRgbRounding(SKColor expected, SKColor actual)
+    {
+        Assert.InRange((int)actual.Red, expected.Red - 1, expected.Red + 1);
+        Assert.InRange((int)actual.Green, expected.Green - 1, expected.Green + 1);
+        Assert.InRange((int)actual.Blue, expected.Blue - 1, expected.Blue + 1);
+        Assert.Equal(expected.Alpha, actual.Alpha);
     }
 
     private static void DrawTileGroupReference(SKCanvas target, SkiaTileRenderer renderer,

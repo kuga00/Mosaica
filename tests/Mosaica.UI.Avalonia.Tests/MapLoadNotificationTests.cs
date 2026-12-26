@@ -455,12 +455,28 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                 var previous = Assert.IsType<MapSnapshot>(map.AdapterAcceptedSnapshotForTesting);
                 map.BeforeHeldWorkerAcquisitionForTesting = request =>
                 {
+                    var workerRelease = release;
                     if (!ReferenceEquals(request.Snapshot.Content, previous.Content) && entered.TrySetResult(request))
-                        release.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+                        workerRelease.Task.WaitAsync(timeout).GetAwaiter().GetResult();
                 };
                 map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#654321", StringComparison.Ordinal)));
                 await Pump(window, () => entered.Task.IsCompleted);
                 var request = await entered.Task;
+                var session = adapter.SessionForTesting;
+                // A style notification can advance the request while the first worker is blocked.
+                await Pump(window, () => session.BranchMonitoringCompletionForTesting.IsCompleted
+                    && !session.IsInvalidationDispatcherRunningForTesting);
+                if (request != adapter.GetAcquisitionRequest())
+                {
+                    var previousRelease = release;
+                    release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    entered = new TaskCompletionSource<AvaloniaMapPresentationAdapter.AcquisitionRequest>(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                    previousRelease.TrySetResult();
+                    await Pump(window, () => entered.Task.IsCompleted);
+                    request = await entered.Task;
+                }
+
                 var worker = Assert.IsAssignableFrom<Task>(map.HeldTaskForTesting);
                 Assert.Same(model.Snapshot, request.Snapshot);
                 Assert.Same(previous, map.AdapterAcceptedSnapshotForTesting);

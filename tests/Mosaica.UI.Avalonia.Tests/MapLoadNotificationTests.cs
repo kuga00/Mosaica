@@ -598,9 +598,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             finally { release.TrySetResult(); window.Close(); await map.DisposeAsync(); }
         });
 
-    // The invalidation sequence sometimes changes during this overlay update.
     [Trait("Category", "E2E")]
-    [Trait("Category", "SlowRunnerSuspect")]
     [Fact]
     public Task OrdinaryWorkerRenewsEachChangedOverlaySnapshotWithinOneSubmission() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

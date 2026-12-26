@@ -262,15 +262,8 @@ public sealed partial class D1PresentationAdapterTests
     [Trait("Category", "E2E")]
     [Theory]
     [InlineData(false)]
-    public Task InertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(bool revoke) =>
-        CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(revoke);
-
-    // The captured messages sometimes lack a replacement for the revoked preview generation.
-    [Trait("Category", "E2E")]
-    [Trait("Category", "SlowRunnerSuspect")]
-    [Theory]
     [InlineData(true)]
-    public Task InertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement_SlowRunner(bool revoke) =>
+    public Task InertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(bool revoke) =>
         CheckInertiaWheel_IncompleteFallbackCannotDisplaceLivePlacement(revoke);
 
     [Trait("Category", "E2E")]

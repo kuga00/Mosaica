@@ -10001,15 +10001,8 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData("different-zoom-retained")]
     [InlineData("offscreen-current-candidate")]
     [InlineData("offscreen-requested-center")]
-    public Task R0_FrameTraceTogglePreservesRetainedPreviewOutcome(string scenario) =>
-        CheckR0_FrameTraceTogglePreservesRetainedPreviewOutcome(scenario);
-
-    // This case previously captured an older preview packet on slow runners.
-    [Trait("Category", "E2E")]
-    [Trait("Category", "SlowRunnerSuspect")]
-    [Theory]
     [InlineData("same-zoom-composite")]
-    public Task R0_FrameTraceTogglePreservesRetainedPreviewOutcome_SlowRunner(string scenario) =>
+    public Task R0_FrameTraceTogglePreservesRetainedPreviewOutcome(string scenario) =>
         CheckR0_FrameTraceTogglePreservesRetainedPreviewOutcome(scenario);
 
     private static async Task CheckR0_FrameTraceTogglePreservesRetainedPreviewOutcome(string scenario)

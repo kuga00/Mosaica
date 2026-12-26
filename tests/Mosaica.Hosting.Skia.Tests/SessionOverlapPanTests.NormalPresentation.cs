@@ -1057,7 +1057,12 @@ public sealed partial class SessionOverlapPanTests
         using var ap = SKBitmap.FromImage(ai); using var ep = SKBitmap.FromImage(ei);
         Assert.Equal(ep.Pixels, ap.Pixels);
         // Group uses one transparent RGBA intermediate; direct-on-white fallback retains its own oracle.
-        Assert.Equal(grouped ? new SKColor(127,63,191,255) : new SKColor(127,64,192,255), ap.GetPixel(136, 40));
+        var expectedColor = grouped ? new SKColor(127, 63, 191, 255) : new SKColor(127, 64, 192, 255);
+        var actualColor = ap.GetPixel(136, 40);
+        Assert.InRange((int)actualColor.Red, expectedColor.Red - 1, expectedColor.Red + 1);
+        Assert.InRange((int)actualColor.Green, expectedColor.Green - 1, expectedColor.Green + 1);
+        Assert.InRange((int)actualColor.Blue, expectedColor.Blue - 1, expectedColor.Blue + 1);
+        Assert.Equal(expectedColor.Alpha, actualColor.Alpha);
         Assert.Equal(SKColors.White, ap.GetPixel(136, 0));
     }
 

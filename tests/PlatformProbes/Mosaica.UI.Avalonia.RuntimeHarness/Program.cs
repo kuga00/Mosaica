@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using SkiaSharp;
@@ -125,6 +126,7 @@ internal static class Program
             var windowAttached = VisualRoot is not null;
             var publicControlComposition = false;
             var nonBackgroundPixels = 0;
+            var mapFillPixels = 0;
             var markerPixels = 0;
             var polylinePixels = 0;
             var polygonPixels = 0;
@@ -203,8 +205,9 @@ internal static class Program
                     () => presentation.CallbackCount > 0
                         && model.Snapshot.Attribution.Entries.Count > 0,
                     TimeSpan.FromSeconds(5));
-                var firstFrame = await CaptureAfterVisualChangeAsync();
+                var firstFrame = await CaptureUntilAsync(static frame => frame.MapFillPixels > 0, "map fill");
                 nonBackgroundPixels = firstFrame.NonBackgroundPixels;
+                mapFillPixels = firstFrame.MapFillPixels;
 
                 // The attribution pass is measured in its dedicated lower-right
                 // region by rendering both display modes, rather than inferring
@@ -216,20 +219,44 @@ internal static class Program
                 attributionRegionChangedPixels = CountRegionDifferences(
                     firstFrame,
                     withoutAttribution,
-                    bottomRightOnly: true);
+                    attributionOnly: true);
                 attributionVisualObserved = attributionRegionChangedPixels > 0
                     && model.Snapshot.Attribution.Entries.Count > 0
                     && _map.CurrentAttribution?.Entries.Count > 0;
 
-                // Render each overlay alone against the same no-overlay frame so
-                // the semantic record ties each public overlay type to measured
-                // pixels, not merely to a Snapshot type check.
-                var overlayBaseCamera = model.Snapshot.Camera;
+                beforeRevision = model.Snapshot.Revision;
+                beforePresentationCallbacks = presentation.CallbackCount;
+                beforePresentationSequence = presentation.LastSequence;
+
+                var beforeCamera = model.Snapshot.Camera;
+                model.SetCamera(new MapCamera(new LngLat(0.375, 0.25), 2.5));
+                panApplied = model.Snapshot.Camera.Center != beforeCamera.Center;
+                fractionalZoomApplied = model.Snapshot.Camera.Zoom == 2.5;
+                await WaitUntilAsync(() => model.Snapshot.Revision > beforeRevision, TimeSpan.FromSeconds(5));
+                await WaitUntilAsync(
+                    () => presentation.CallbackCount > beforePresentationCallbacks
+                        && presentation.LastSequence > beforePresentationSequence,
+                    TimeSpan.FromSeconds(5));
+                var secondFrame = await CaptureUntilAsync(
+                    frame => frame.MapFillPixels > 0 && CountRegionDifferences(firstFrame, frame) > 0,
+                    "map fill after the camera change");
+                mapFillPixels = secondFrame.MapFillPixels;
+                nonBackgroundPixels = Math.Max(nonBackgroundPixels, secondFrame.NonBackgroundPixels);
+                cameraFrameChangedPixels = CountRegionDifferences(firstFrame, secondFrame);
+                afterRevision = model.Snapshot.Revision;
+                afterPresentationCallbacks = presentation.CallbackCount;
+                afterPresentationSequence = presentation.LastSequence;
+                if (secondFrame.NonBackgroundPixels == 0)
+                {
+                    errors.Add("visual render produced no non-background pixels");
+                }
+
+                await RestoreCameraAsync(model, beforeCamera, presentation);
+                // Capture each overlay alone to measure its own pixels.
                 var markerCapture = await ReplaceOverlaysAndCaptureAsync(model, "marker", [marker], presentation);
                 var polylineCapture = await ReplaceOverlaysAndCaptureAsync(model, "polyline", [polyline], presentation);
                 var polygonCapture = await ReplaceOverlaysAndCaptureAsync(model, "polygon", [polygon], presentation);
                 _ = await ReplaceOverlaysAndCaptureAsync(model, "all", allOverlays, presentation);
-                await RestoreCameraAsync(model, overlayBaseCamera, presentation);
                 overlayPresentations.Add(markerCapture.Sample);
                 overlayPresentations.Add(polylineCapture.Sample);
                 overlayPresentations.Add(polygonCapture.Sample);
@@ -243,36 +270,6 @@ internal static class Program
                     nonBackgroundPixels,
                     Math.Max(markerCapture.Frame.NonBackgroundPixels,
                         Math.Max(polylineCapture.Frame.NonBackgroundPixels, polygonCapture.Frame.NonBackgroundPixels)));
-
-                beforeRevision = model.Snapshot.Revision;
-                beforePresentationCallbacks = presentation.CallbackCount;
-                beforePresentationSequence = presentation.LastSequence;
-                var beforeCameraFrame = CaptureFrame();
-
-                var beforeCamera = model.Snapshot.Camera;
-                model.SetCamera(new MapCamera(new LngLat(0.375, 0.25), 2.5));
-                panApplied = model.Snapshot.Camera.Center != beforeCamera.Center;
-                fractionalZoomApplied = model.Snapshot.Camera.Zoom == 2.5;
-                await WaitUntilAsync(() => model.Snapshot.Revision > beforeRevision, TimeSpan.FromSeconds(5));
-                await WaitUntilAsync(
-                    () => presentation.CallbackCount > beforePresentationCallbacks
-                        && presentation.LastSequence > beforePresentationSequence,
-                    TimeSpan.FromSeconds(5));
-                await Dispatcher.UIThread.InvokeAsync(() => { });
-                await Task.Delay(75).ConfigureAwait(true);
-                // The callback/sequence wait above is the presentation barrier;
-                // capture immediately after it rather than using a time delay
-                // as a proxy for compositor completion.
-                var secondFrame = CaptureFrame();
-                nonBackgroundPixels = Math.Max(nonBackgroundPixels, secondFrame.NonBackgroundPixels);
-                cameraFrameChangedPixels = CountRegionDifferences(beforeCameraFrame, secondFrame);
-                afterRevision = model.Snapshot.Revision;
-                afterPresentationCallbacks = presentation.CallbackCount;
-                afterPresentationSequence = presentation.LastSequence;
-                if (secondFrame.NonBackgroundPixels == 0)
-                {
-                    errors.Add("visual render produced no non-background pixels");
-                }
             }
             catch (Exception exception)
             {
@@ -307,6 +304,7 @@ internal static class Program
                 && publicControlComposition
                 && presentation.CallbackCount > 0
                 && nonBackgroundPixels > 0
+                && mapFillPixels > 0
                 && markerObserved
                 && polylineObserved
                 && polygonObserved
@@ -314,6 +312,7 @@ internal static class Program
                 && attributionRegionChangedPixels > 0
                 && panApplied
                 && fractionalZoomApplied
+                && cameraFrameChangedPixels > 0
                 && afterRevision > beforeRevision
                 && afterPresentationCallbacks > beforePresentationCallbacks
                 && afterPresentationSequence > beforePresentationSequence
@@ -333,6 +332,7 @@ internal static class Program
                 PublicControlComposition: publicControlComposition,
                 PresentationCallbacks: presentation.CallbackCount,
                 NonBackgroundPixels: nonBackgroundPixels,
+                MapFillPixels: mapFillPixels,
                 MarkerPixels: markerPixels,
                 PolylinePixels: polylinePixels,
                 PolygonPixels: polygonPixels,
@@ -360,15 +360,15 @@ internal static class Program
         {
             await Dispatcher.UIThread.InvokeAsync(() => InvalidateVisual());
             await Task.Delay(50).ConfigureAwait(true);
-            return CaptureFrame();
+            return await CaptureFrameAsync();
         }
 
-        private FrameObservation CaptureFrame()
+        private async Task<FrameObservation> CaptureFrameAsync()
         {
-            var width = Math.Max(1, (int)Math.Ceiling(Bounds.Width));
-            var height = Math.Max(1, (int)Math.Ceiling(Bounds.Height));
-            using var target = new RenderTargetBitmap(new PixelSize(width, height), new Vector(96, 96));
-            target.Render(this);
+            var visual = ElementComposition.GetElementVisual(this)
+                ?? throw new InvalidOperationException("The probe window has no composition visual.");
+            using var target = await visual.Compositor.CreateCompositionVisualSnapshot(visual, 1)
+                ?? throw new InvalidOperationException("The compositor did not produce a visual snapshot.");
             using var stream = new MemoryStream();
             target.Save(stream, PngBitmapEncoderOptions.Default);
             stream.Position = 0;
@@ -377,41 +377,50 @@ internal static class Program
             var baseline = bitmap.GetPixel(0, 0);
             var pixels = new SKColor[bitmap.Width * bitmap.Height];
             var nonBackground = 0;
+            var mapFill = 0;
             var marker = 0;
             var polyline = 0;
             var polygon = 0;
+            var attributionStart = AttributionStartRow(bitmap.Height);
             for (var y = 0; y < bitmap.Height; y++)
             {
                 for (var x = 0; x < bitmap.Width; x++)
                 {
                     var pixel = bitmap.GetPixel(x, y);
                     pixels[(y * bitmap.Width) + x] = pixel;
+                    if (y >= attributionStart) continue;
                     if (pixel.Alpha > 8 && pixel != baseline)
                     {
                         nonBackground++;
                     }
+                    if (IsMapFillPixel(pixel)) mapFill++;
                     if (IsMarkerPixel(pixel)) marker++;
                     if (IsPolylinePixel(pixel)) polyline++;
                     if (IsPolygonPixel(pixel)) polygon++;
                 }
             }
 
-            return new FrameObservation(bitmap.Width, bitmap.Height, pixels, nonBackground, marker, polyline, polygon);
+            return new FrameObservation(bitmap.Width, bitmap.Height, pixels, nonBackground, mapFill, marker, polyline, polygon);
         }
+
+        // The probe uses one attribution line at the bottom of the window.
+        // Reserve the entire lower band so different system fonts can change its width.
+        private static int AttributionStartRow(int height) => height * 3 / 4;
 
         private static int CountRegionDifferences(
             FrameObservation first,
             FrameObservation second,
-            bool bottomRightOnly = false)
+            bool attributionOnly = false)
         {
             if (first.Width != second.Width || first.Height != second.Height)
                 throw new InvalidDataException("Frame dimensions changed during visual observation.");
-            var startX = bottomRightOnly ? first.Width * 3 / 4 : 0;
-            var startY = bottomRightOnly ? first.Height * 3 / 4 : 0;
+            var attributionStart = AttributionStartRow(first.Height);
+            var startY = attributionOnly ? attributionStart : 0;
+            var endY = attributionOnly ? first.Height : attributionStart;
             var differences = 0;
-            for (var y = startY; y < first.Height; y++)
+            for (var y = startY; y < endY; y++)
             {
-                for (var x = startX; x < first.Width; x++)
+                for (var x = 0; x < first.Width; x++)
                 {
                     var index = (y * first.Width) + x;
                     if (first.Pixels[index] != second.Pixels[index]) differences++;
@@ -420,6 +429,13 @@ internal static class Program
 
             return differences;
         }
+
+        // The synthetic fill is #486C5A at 90% opacity over a dark background.
+        private static bool IsMapFillPixel(SKColor pixel) =>
+            pixel.Alpha == 255
+            && pixel.Red is >= 66 and <= 74
+            && pixel.Green is >= 99 and <= 110
+            && pixel.Blue is >= 85 and <= 92;
 
         private static bool IsMarkerPixel(SKColor pixel) =>
             pixel.Alpha > 120
@@ -431,8 +447,10 @@ internal static class Program
             && pixel.Blue > pixel.Red + 90
             && pixel.Blue > pixel.Green + 20;
 
+        // Distinguish the green overlay from the muted green synthetic map fill.
         private static bool IsPolygonPixel(SKColor pixel) =>
             pixel.Alpha > 40
+            && pixel.Green > 120
             && pixel.Green > pixel.Red + 15
             && pixel.Green > pixel.Blue + 8;
 
@@ -468,7 +486,7 @@ internal static class Program
             var afterSequence = tracker.LastSequence;
             if (afterCallbacks <= beforeCallbacks || afterSequence <= beforeSequence)
                 throw new InvalidDataException($"Overlay presentation did not advance for {overlayKind}.");
-            var captured = await CaptureUntilOverlayAsync(overlayKind, TimeSpan.FromSeconds(5));
+            var captured = await CaptureUntilAsync(frame => HasOverlayPixels(frame, overlayKind), $"{overlayKind} overlay");
             return new OverlayCapture(
                 captured,
                 new OverlayPresentationSample(
@@ -479,24 +497,31 @@ internal static class Program
                     afterSequence));
         }
 
-        private async Task<FrameObservation> CaptureUntilOverlayAsync(string overlayKind, TimeSpan timeout)
+        private async Task<FrameObservation> CaptureUntilAsync(Func<FrameObservation, bool> isReady, string observation)
         {
-            using var cancellation = new CancellationTokenSource(timeout);
-            while (true)
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
             {
-                var frame = CaptureFrame();
-                if (GetOverlayPixels(frame, overlayKind) > 0) return frame;
-                cancellation.Token.ThrowIfCancellationRequested();
-                await Task.Delay(20, cancellation.Token).ConfigureAwait(true);
+                while (true)
+                {
+                    var frame = await CaptureFrameAsync().WaitAsync(cancellation.Token);
+                    if (isReady(frame)) return frame;
+                    await Task.Delay(20, cancellation.Token).ConfigureAwait(true);
+                }
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out waiting for {observation}.");
             }
         }
 
-        private static int GetOverlayPixels(FrameObservation frame, string overlayKind) => overlayKind switch
+        private static bool HasOverlayPixels(FrameObservation frame, string overlayKind) => overlayKind switch
         {
-            "marker" => frame.MarkerPixels,
-            "polyline" => frame.PolylinePixels,
-            "polygon" => frame.PolygonPixels,
-            _ => frame.MarkerPixels + frame.PolylinePixels + frame.PolygonPixels,
+            "marker" => frame.MarkerPixels > 0,
+            "polyline" => frame.PolylinePixels > 0,
+            "polygon" => frame.PolygonPixels > 0,
+            "all" => frame.MarkerPixels > 0 && frame.PolylinePixels > 0 && frame.PolygonPixels > 0,
+            _ => throw new ArgumentOutOfRangeException(nameof(overlayKind)),
         };
 
         private static async Task RestoreCameraAsync(
@@ -554,6 +579,7 @@ internal static class Program
         int Height,
         SKColor[] Pixels,
         int NonBackgroundPixels,
+        int MapFillPixels,
         int MarkerPixels,
         int PolylinePixels,
         int PolygonPixels);
@@ -594,6 +620,7 @@ internal static class Program
         bool PublicControlComposition,
         int PresentationCallbacks,
         int NonBackgroundPixels,
+        int MapFillPixels,
         int MarkerPixels,
         int PolylinePixels,
         int PolygonPixels,
@@ -625,6 +652,7 @@ internal static class Program
             PublicControlComposition: false,
             PresentationCallbacks: 0,
             NonBackgroundPixels: 0,
+            MapFillPixels: 0,
             MarkerPixels: 0,
             PolylinePixels: 0,
             PolygonPixels: 0,

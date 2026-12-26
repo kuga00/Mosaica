@@ -719,11 +719,14 @@ public sealed class OverlayRenderingTests
                     new MapOverlayColor(10, 20, 30, 200), 6, .5,
                     MapOverlayLineJoin.Bevel, cap),
             ], camera, viewport);
-            var pixel = bitmap.GetPixel(25, 15);
-            Assert.Equal(100, pixel.Alpha);
-            Assert.InRange(pixel.Red, (byte)9, (byte)11);
-            Assert.InRange(pixel.Green, (byte)19, (byte)21);
-            Assert.InRange(pixel.Blue, (byte)29, (byte)31);
+            using var pixels = bitmap.PeekPixels();
+            Assert.Equal(SKColorType.Rgba8888, bitmap.ColorType);
+            Assert.Equal(SKAlphaType.Premul, bitmap.AlphaType);
+            var pixel = pixels.GetPixelSpan().Slice(15 * pixels.RowBytes + 25 * 4, 4);
+            Assert.Equal(100, pixel[3]);
+            Assert.InRange(pixel[0], (byte)3, (byte)4);
+            Assert.InRange(pixel[1], (byte)7, (byte)8);
+            Assert.InRange(pixel[2], (byte)11, (byte)12);
         }
         finally
         {

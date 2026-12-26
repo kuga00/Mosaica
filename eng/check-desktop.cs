@@ -152,7 +152,7 @@ internal static class DesktopCheck
             xvfb: xvfb, record: path);
 
         var record = Read(path);
-        foreach (var key in new[] { "SchemaVersion", "PackageVersion", "CameraFrameChangedPixels", "Errors" })
+        foreach (var key in new[] { "SchemaVersion", "PackageVersion", "Errors" })
             Require(record.TryGetProperty(key, out _), $"Missing observation: {key}.");
         Require(record.GetProperty("ExitCode").GetInt32() == 0, "Runtime harness reported a failure.");
         CheckRid(rid, Value(record, "RuntimeIdentifier"));
@@ -160,8 +160,8 @@ internal static class DesktopCheck
             "PolylineObserved", "PolygonObserved", "AttributionVisualObserved", "PanApplied",
             "FractionalZoomApplied", "CleanupCompleted" })
             Require(record.GetProperty(key).GetBoolean(), $"Not observed: {key}.");
-        foreach (var key in new[] { "PresentationCallbacks", "NonBackgroundPixels", "MarkerPixels",
-            "PolylinePixels", "PolygonPixels", "AttributionRegionChangedPixels" })
+        foreach (var key in new[] { "PresentationCallbacks", "NonBackgroundPixels", "MapFillPixels", "MarkerPixels",
+            "PolylinePixels", "PolygonPixels", "AttributionRegionChangedPixels", "CameraFrameChangedPixels" })
             Require(record.GetProperty(key).GetInt32() > 0, $"No measurements for {key}.");
         static void Advanced(JsonElement item, string key) =>
             Require(item.GetProperty("After" + key).GetUInt64() > item.GetProperty("Before" + key).GetUInt64(),

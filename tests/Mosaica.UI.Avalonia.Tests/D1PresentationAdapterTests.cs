@@ -7959,7 +7959,7 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                var first = CreatePixelContent("old-pixel", "#ff0000", "old-credit");
+                var first = CreatePixelContent("old-pixel", "#ff0000", "old-credit", tile: PixelLineTileAtY(4));
                 model = new MapModel(
                     adapter,
                     new MapCamera(new LngLat(0, 0), 1),
@@ -7978,7 +7978,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var firstFrame = window.CaptureRenderedFrame())
                 using (var firstBitmap = Decode(firstFrame))
                 {
-                    Assert.True(ContainsColor(firstBitmap, IsRed),
+                    Assert.True(ContainsColor(firstBitmap, static pixel => pixel == SKColors.Red),
                         "expected the first accepted frame to paint at least one red pixel");
                 }
 
@@ -7988,7 +7988,7 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Equal(0, oldOwner.DisposeCountForTesting);
                 Assert.DoesNotContain(renderedOperations, operation => ReferenceEquals(operation, oldOwner));
 
-                var replacement = CreatePixelContent("new-pixel", "#0000ff", "new-credit");
+                var replacement = CreatePixelContent("new-pixel", "#0000ff", "new-credit", tile: PixelLineTileAtY(4));
                 var replacementRevision = model.SetContent(replacement.Content);
                 await Eventually(() =>
                 {
@@ -8006,7 +8006,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var replacementFrame = window.CaptureRenderedFrame())
                 using (var replacementBitmap = Decode(replacementFrame))
                 {
-                    Assert.True(ContainsColor(replacementBitmap, IsBlue),
+                    Assert.True(ContainsColor(replacementBitmap, static pixel => pixel == SKColors.Blue),
                         "expected the replacement accepted frame to paint at least one blue pixel");
                 }
             }
@@ -8633,7 +8633,7 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 var adapter = control.CreatePresentationAdapterForTesting();
-                var first = CreatePixelContent("transfer-old", "#ff0000", "old-credit");
+                var first = CreatePixelContent("transfer-old", "#ff0000", "old-credit", tile: PixelLineTileAtY(4));
                 model = new MapModel(
                     adapter,
                     new MapCamera(new LngLat(0, 0), 1),
@@ -8653,7 +8653,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var oldFrame = window.CaptureRenderedFrame())
                 using (var oldBitmap = Decode(oldFrame))
                 {
-                    Assert.True(ContainsColor(oldBitmap, IsRed),
+                    Assert.True(ContainsColor(oldBitmap, static pixel => pixel == SKColors.Red),
                         "the accepted old frame must be observable before arming transfer failure");
                 }
 
@@ -8722,7 +8722,7 @@ public sealed partial class D1PresentationAdapterTests
                         throw observerFailure;
                 };
 
-                var failed = CreatePixelContent("transfer-failed", "#00ff00", "failed-credit");
+                var failed = CreatePixelContent("transfer-failed", "#00ff00", "failed-credit", tile: PixelLineTileAtY(4));
                 _ = model.SetContent(failed.Content);
                 var firstObservation = await firstFailure.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(firstObservation.Sequence > 0);
@@ -8737,7 +8737,7 @@ public sealed partial class D1PresentationAdapterTests
                 // would not advance the session sequence.  The revision is
                 // intentionally not used as a timing oracle; the observer
                 // sequence is.
-                var failedAgain = CreatePixelContent("transfer-failed-again", "#00ff00", "failed-credit-later");
+                var failedAgain = CreatePixelContent("transfer-failed-again", "#00ff00", "failed-credit-later", tile: PixelLineTileAtY(4));
                 model.SetContent(failedAgain.Content);
                 await Eventually(() =>
                 {
@@ -8779,7 +8779,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var blockedFrame = window.CaptureRenderedFrame())
                 using (var blockedBitmap = Decode(blockedFrame))
                 {
-                    Assert.True(ContainsColor(blockedBitmap, IsRed),
+                    Assert.True(ContainsColor(blockedBitmap, static pixel => pixel == SKColors.Red),
                         "the old accepted pixel must remain while retry is blocked");
                 }
 
@@ -8787,7 +8787,7 @@ public sealed partial class D1PresentationAdapterTests
                 secondWindow = new Window { Width = 64, Height = 64, Content = secondControl };
                 secondWindow.Show();
                 var secondAdapter = secondControl.CreatePresentationAdapterForTesting();
-                var second = CreatePixelContent("transfer-isolated", "#00ffff", "isolated-credit");
+                var second = CreatePixelContent("transfer-isolated", "#00ffff", "isolated-credit", tile: PixelLineTileAtY(4));
                 secondModel = new MapModel(
                     secondAdapter,
                     new MapCamera(new LngLat(0, 0), 1),
@@ -8803,8 +8803,7 @@ public sealed partial class D1PresentationAdapterTests
                 using (var secondFrame = secondWindow.CaptureRenderedFrame())
                 using (var secondBitmap = Decode(secondFrame))
                 {
-                    Assert.True(ContainsColor(secondBitmap, color =>
-                        color.Alpha > 0 && color.Blue > color.Red + 20 && color.Green > color.Red + 20),
+                    Assert.True(ContainsColor(secondBitmap, static pixel => pixel == SKColors.Cyan),
                         "the second control must admit and render its own frame while the target is blocked");
                 }
                 lock (observationGate)
@@ -8815,7 +8814,7 @@ public sealed partial class D1PresentationAdapterTests
 
                 Volatile.Write(ref retryReleased, 1);
                 control.TransferPresentationInjectionForTesting = null;
-                var recovered = CreatePixelContent("transfer-recovered", "#00ff00", "recovered-credit");
+                var recovered = CreatePixelContent("transfer-recovered", "#00ff00", "recovered-credit", tile: PixelLineTileAtY(4));
                 var recoveredRevision = model.SetContent(recovered.Content);
                 await Eventually(() =>
                 {
@@ -8827,8 +8826,10 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() => oldLifetime.IsFrameDisposedForTesting);
                 Assert.Equal(recoveredRevision, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
                 using (var recoveredFrame = window.CaptureRenderedFrame())
+                using (var recoveredBitmap = Decode(recoveredFrame))
                 {
-                    Assert.NotNull(recoveredFrame);
+                    Assert.True(ContainsColor(recoveredBitmap, static pixel => pixel == SKColors.Lime),
+                        "the recovered frame must render its green line");
                 }
 
                 lock (observationGate)
@@ -8842,7 +8843,7 @@ public sealed partial class D1PresentationAdapterTests
                 {
                     if (stage == "map-labels") throw nonTransferFault;
                 };
-                var stageOnly = CreatePixelContent("transfer-stage-only", "#0000ff", "stage-credit");
+                var stageOnly = CreatePixelContent("transfer-stage-only", "#0000ff", "stage-credit", tile: PixelLineTileAtY(4));
                 var stageOnlyRevision = model.SetContent(stageOnly.Content);
                 await Eventually(() =>
                 {

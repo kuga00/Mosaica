@@ -1384,13 +1384,14 @@ public sealed partial class D1PresentationAdapterTests
     public Task InertiaDirectInterruptionBeforeFirstDrawCommitsDragEnd() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
-            await using var f = await InertiaFixture.Create(direct: true);
+            await using var f = await InertiaFixture.Create(direct: true,
+                content: CreatePixelContent("inertia", "#ff0000", "inertia credit", tile: PixelLineTileAtY(4)).Content);
             var start = f.Model.Snapshot.Camera;
             var sequence = f.Adapter.InputSequenceForTesting;
             f.MoveTwice();
             Assert.True(f.Control.PanPreviewActiveForTesting);
             using (var frame = f.Window.CaptureRenderedFrame())
-            using (var bitmap = Decode(frame)) Assert.Contains(bitmap.Pixels, IsRed);
+            using (var bitmap = Decode(frame)) Assert.Contains(SKColors.Red, bitmap.Pixels);
             var dragEnd = MapInputInteraction.DragCenter(MapInputInteraction.SnapshotViewport(f.Model.Snapshot),
                 default, new ScreenPoint(52, 0), subtractBeforeAdding: false);
             Assert.NotEqual(start.Center, dragEnd);

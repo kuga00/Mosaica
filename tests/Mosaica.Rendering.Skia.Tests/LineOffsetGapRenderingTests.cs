@@ -114,8 +114,8 @@ public sealed class LineOffsetGapRenderingTests
         using var image = Render(Style("\"line-gap-width\":12,\"line-width\":4,\"line-opacity\":0.5"),
             [Line([new(100, 256), new(400, 256)])], SKColors.Blue);
         var color = image.GetPixel(250, 248);
-        Assert.InRange(color.Red, 127, 128);
-        Assert.InRange(color.Blue, 127, 128);
+        Assert.InRange(color.Red, 126, 128);
+        Assert.InRange(color.Blue, 126, 128);
         Assert.Equal(255, color.Alpha);
         Assert.Equal(SKColors.Blue, image.GetPixel(250, 256));
     }

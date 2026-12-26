@@ -51,7 +51,7 @@ internal static class SyntheticMapContent
             WriteVarint(geometry, 9);
             WriteVarint(geometry, ZigZag(100));
             WriteVarint(geometry, ZigZag(100));
-            WriteVarint(geometry, 19);
+            WriteVarint(geometry, (3u << 3) | 2u); // LineTo, three points.
             WriteVarint(geometry, ZigZag(3896));
             WriteVarint(geometry, ZigZag(0));
             WriteVarint(geometry, ZigZag(0));
@@ -66,10 +66,10 @@ internal static class SyntheticMapContent
             WriteBytes(feature, 34, geometry);
 
             var layer = new List<byte>();
-            WriteVarint(layer, 8, 2);
-            WriteString(layer, 18, "synthetic");
-            WriteBytes(layer, 26, feature);
-            WriteVarint(layer, 120, 4096);
+            WriteVarint(layer, 120, 2); // Version, field 15.
+            WriteString(layer, 10, "synthetic"); // Name, field 1.
+            WriteBytes(layer, 18, feature); // Feature, field 2.
+            WriteVarint(layer, 40, 4096); // Extent, field 5.
 
             var tile = new List<byte>();
             WriteBytes(tile, 26, layer);

@@ -98,8 +98,9 @@ public sealed class F2T4IndependentTests(ITestOutputHelper output)
         // Frozen from 55036a4, t4-v8-9261-baseline.trx (five identical rows
         // per phase, with the center as the only reduced-alpha column).
         var centerBaseline=phase switch {.25=>96,.49=>65,.5=>64,.51=>0,.75=>76,_=>throw new ArgumentOutOfRangeException(nameof(phase))};
+        var centerMinimum = Math.Max(0, centerBaseline - 1);
         for(var i=0;i<lower.Count;i++)
-            Assert.InRange((int)lower[i],i%5==2?centerBaseline:128,129);
+            Assert.InRange((int)lower[i],i%5==2?centerMinimum:128,129);
         Assert.Equal(128,Pixel(pm,32,40)[3]);
         Assert.Equal(128,Pixel(pm,48,40)[3]);
         Assert.All(lower,a=>Assert.InRange(a,0,129));

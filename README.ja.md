@@ -85,8 +85,11 @@ Mosaica は地図のデータを含みません。スタイル・タイル・文
 - 地図は平らな Web メルカトルです。`fill-extrusion` は平らに描き、傾き・3D・地形・空・霧・地球儀の投影・切り替えの
   アニメーション（transition）には対応しません。スタイルのこれらの指定は無視します。
 - 何も飛ばさずに読み込めた地図でも、同じスタイルを MapLibre で見たときと違って見えることがあります。
-- Windows で確かめました。Linux（Ubuntu）では、ビルドと、画面を使わない自動の試験が通ることを確かめましたが、
-  Linux のデスクトップで地図を操作しての確認はしていません。macOS は確かめていません。
+- Windows では、地図を手で操作して確かめました。Linux（Ubuntu）と macOS（Apple Silicon）では、自動の試験と、
+  ウィンドウを開いて小さな地図を描く確認が通っています。Linux で手で操作したのは WSLg だけで、ふつうのデスクトップでは
+  試していません。macOS では手で操作しての確認をしていません。Intel の Mac は確かめていません。
+- macOS の `0.1.0-preview.1` では、Noto Sans JP・Noto Sans CJK JP・Yu Gothic のどれかが入っていないと、マーカーの文字を
+  描けません。次の版からは、macOS に入っている Hiragino Sans と Helvetica も使います。
 
 ## サンプル
 

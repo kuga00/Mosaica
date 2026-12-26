@@ -100,9 +100,14 @@ or from a provider you choose, and each provider has its own terms.
   supported; those style settings are ignored.
 - A map that loads with nothing skipped can still look different from the
   same style in MapLibre.
-- Tested on Windows. On Linux (Ubuntu), the library builds and the automated
-  tests pass without a display; the interactive control has not been checked
-  on a Linux desktop. macOS has not been tested.
+- Tested by hand on Windows. On Linux (Ubuntu) and macOS (Apple Silicon), the
+  automated tests pass, and so does a check that opens a window and draws a
+  small map. On Linux, the control has been used by hand only under WSLg, not
+  on a regular desktop. It has not been used by hand on macOS. Intel Macs have
+  not been tested.
+- On macOS, `0.1.0-preview.1` cannot draw marker text unless Noto Sans JP,
+  Noto Sans CJK JP or Yu Gothic is installed. The next version can also use
+  Hiragino Sans and Helvetica, which come with macOS.
 
 ## Samples
 

@@ -28,13 +28,15 @@ internal sealed class TileLoadOutcome
         NoDataReason? noDataReason = null,
         FailureInfo? failure = null,
         Exception? exception = null,
-        RetryAfterHint? retryAfter = null)
+        RetryAfterHint? retryAfter = null,
+        int? httpStatusCode = null)
     {
         Kind = kind;
         NoDataReason = noDataReason;
         Failure = failure;
         Exception = exception;
         RetryAfter = retryAfter;
+        HttpStatusCode = httpStatusCode;
     }
 
     public TileLoadOutcomeKind Kind { get; }
@@ -42,6 +44,7 @@ internal sealed class TileLoadOutcome
     public FailureInfo? Failure { get; }
     public Exception? Exception { get; }
     public RetryAfterHint? RetryAfter { get; }
+    internal int? HttpStatusCode { get; }
 
     public bool IsTerminal => Kind is not TileLoadOutcomeKind.Pending;
 
@@ -57,11 +60,11 @@ internal sealed class TileLoadOutcome
     internal static TileLoadOutcome NoData(NoDataReason reason) =>
         new(TileLoadOutcomeKind.NoData, noDataReason: reason);
 
-    internal static TileLoadOutcome Transient(FailureInfo failure, RetryAfterHint? retryAfter) =>
-        new(TileLoadOutcomeKind.TransientFailure, failure: failure, retryAfter: retryAfter);
+    internal static TileLoadOutcome Transient(FailureInfo failure, RetryAfterHint? retryAfter, int? httpStatusCode = null) =>
+        new(TileLoadOutcomeKind.TransientFailure, failure: failure, retryAfter: retryAfter, httpStatusCode: httpStatusCode);
 
-    internal static TileLoadOutcome Permanent(FailureInfo failure) =>
-        new(TileLoadOutcomeKind.PermanentFailure, failure: failure);
+    internal static TileLoadOutcome Permanent(FailureInfo failure, int? httpStatusCode = null) =>
+        new(TileLoadOutcomeKind.PermanentFailure, failure: failure, httpStatusCode: httpStatusCode);
 
     internal static TileLoadOutcome DecodeFailure(Exception exception) =>
         new(

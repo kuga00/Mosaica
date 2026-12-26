@@ -215,9 +215,9 @@ internal sealed class TileJsonLoader : IAsyncDisposable
             if (IsRedirect(response.StatusCode))
             {
                 if (response.Location is null)
-                    throw new HttpRequestException("The TileJSON redirect omitted Location.");
+                    throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON redirect omitted Location.");
                 if (redirects == _options.MaxRedirects)
-                    throw new HttpRequestException("The TileJSON redirect limit was exceeded.");
+                    throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON redirect limit was exceeded.");
 
                 Uri next;
                 try
@@ -228,21 +228,24 @@ internal sealed class TileJsonLoader : IAsyncDisposable
                 }
                 catch (UriFormatException exception)
                 {
-                    throw new HttpRequestException("The TileJSON redirect Location is invalid.", exception);
+                    throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON redirect Location is invalid.", exception);
                 }
 
                 ValidateRedirectUri(next);
                 if (!visited.Add(next.OriginalString))
-                    throw new HttpRequestException("The TileJSON redirect chain contains a loop.");
+                    throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON redirect chain contains a loop.");
                 redirects++;
                 current = next;
                 continue;
             }
 
             if (response.StatusCode is < 200 or > 299)
-                throw new HttpRequestException($"The TileJSON request returned HTTP {response.StatusCode}.");
+                throw new HttpRequestException($"The TileJSON request returned HTTP {response.StatusCode}.",
+                    null, (HttpStatusCode)response.StatusCode);
             if (response.ContentLength is < 0 || response.ContentLength > _options.MaxResponseBytes)
-                throw new InvalidDataException("InvalidValue: TileJSON response exceeds the configured byte limit.");
+                throw ResourceLoadExceptionInfo.Mark(
+                    new InvalidDataException("InvalidValue: TileJSON response exceeds the configured byte limit."),
+                    ResourceLoadIssue.Unspecified);
 
             var bytes = await ReadBoundedAsync(response.Content, cancellationToken).ConfigureAwait(false);
             var finalUri = response.FinalUri;
@@ -276,7 +279,9 @@ internal sealed class TileJsonLoader : IAsyncDisposable
                 return output.ToArray();
             total = checked(total + count);
             if (total > _options.MaxResponseBytes)
-                throw new InvalidDataException("InvalidValue: TileJSON response exceeds the configured byte limit.");
+                throw ResourceLoadExceptionInfo.Mark(
+                    new InvalidDataException("InvalidValue: TileJSON response exceeds the configured byte limit."),
+                    ResourceLoadIssue.Unspecified);
             output.Write(buffer, 0, count);
         }
     }
@@ -411,8 +416,10 @@ internal sealed class TileJsonLoader : IAsyncDisposable
     {
         if (!values.TryGetValue("scheme", out var element))
             return "xyz";
-        if (element.ValueKind != JsonValueKind.String
-            || !string.Equals(element.GetString(), "xyz", StringComparison.Ordinal))
+        var scheme = element.ValueKind == JsonValueKind.String ? element.GetString() : null;
+        if (scheme == "tms")
+            throw ResourceLoadExceptionInfo.Mark(Invalid("scheme must be exactly 'xyz'"), ResourceLoadIssue.Unspecified);
+        if (scheme != "xyz")
             throw Invalid("scheme must be exactly 'xyz'");
         return "xyz";
     }
@@ -445,7 +452,9 @@ internal sealed class TileJsonLoader : IAsyncDisposable
         foreach (var name in extension.Keys)
         {
             if (name is not ("attributionProfileId" or "isAttributionNotRequired"))
-                throw new InvalidDataException($"Unsupported: mosaica property '{name}' is unsupported.");
+                throw ResourceLoadExceptionInfo.Mark(
+                    new InvalidDataException($"Unsupported: mosaica property '{name}' is unsupported."),
+                    ResourceLoadIssue.Unspecified);
         }
 
         var profile = ReadOptionalText(extension, "attributionProfileId", allowNull: false);
@@ -464,7 +473,8 @@ internal sealed class TileJsonLoader : IAsyncDisposable
     private void ValidateString(string value, string description)
     {
         if (value.Length > _options.MaxStringLength)
-            throw Invalid($"{description} exceeds the configured string limit");
+            throw ResourceLoadExceptionInfo.Mark(Invalid($"{description} exceeds the configured string limit"),
+                ResourceLoadIssue.Unspecified);
     }
 
     private string BuildContentIdentity(Uri finalUri, string? validator, byte[] bytes, ulong sequence)
@@ -542,7 +552,7 @@ internal sealed class TileJsonLoader : IAsyncDisposable
         if (!uri.IsAbsoluteUri
             || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
             || !string.IsNullOrEmpty(uri.Fragment))
-            throw new HttpRequestException("The TileJSON redirect URI must be absolute HTTPS without a fragment.");
+            throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON redirect URI must be absolute HTTPS without a fragment.");
     }
 
     private static InvalidDataException Invalid(string message) =>

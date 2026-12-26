@@ -602,12 +602,13 @@ public sealed class PmTilesTileSourceTests
             .Build();
         var options = new PmTilesTileSourceOptions(maxCompressedBytes: 1);
 
-        await Assert.ThrowsAsync<PmTilesArchiveException>(async () =>
+        var exception = await Assert.ThrowsAsync<PmTilesArchiveException>(async () =>
             await PmTilesTileSource.OpenAsync(
                 new CountingReader(archive),
                 "compressed-limit",
                 options,
                 CancellationToken.None));
+        Assert.Equal(ResourceLoadIssue.Unspecified, ResourceLoadExceptionInfo.GetIssue(exception));
     }
 
     [Fact]

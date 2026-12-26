@@ -50,7 +50,8 @@ public sealed partial class MapControl
             if (!IsCurrent() || LoadState == MapLoadState.Failed) return;
             if (state != MapLoadState.Loading && LoadState == state && LoadFailures.Count == failures.Count
                 && LoadFailures.Zip(failures).All(pair => pair.First.Kind == pair.Second.Kind
-                    && pair.First.SourceId == pair.Second.SourceId)) return;
+                    && pair.First.SourceId == pair.Second.SourceId
+                    && pair.First.Problem == pair.Second.Problem)) return;
             SetStyleLoadStatus(state, failures.Count == 0 ? Array.Empty<MapLoadFailure>() : Array.AsReadOnly(failures.ToArray()));
             _styleEntryModel?.PublishLoadStateChanged(new MapLoadStateChangedEventArgs(state, LoadFailures),
                 IsCurrent, ObserveNotificationFault);

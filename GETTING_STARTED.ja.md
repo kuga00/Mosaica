@@ -2,6 +2,8 @@
 
 [English](GETTING_STARTED.md)
 
+> このページは開発中の内容で、公開済みのパッケージにない API を含むことがあります。`0.1.0-preview.1` を使う場合は、[その版の文書](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/GETTING_STARTED.ja.md)を読んでください。
+
 空の Avalonia アプリに地図を出し、手元のファイル、図形、クリック、読み込みの状態、帰属の扱いを足していきます。
 ここで使うのは、`Mosaica.Avalonia` パッケージの公開の API だけです。
 
@@ -76,6 +78,9 @@ public partial class MainWindow : Window
 
 スタイルは、地図の見た目と、タイル・文字・アイコンの取得先を決めます。提供元ごとに利用条件があるので、
 公開する前に読んでください。スタイルの URL は、提供元が公開しているものを使ってください。作った URL やキーでは動きません。提供元の帰属は、地図の上の見える所に出し続けてください（6 を参照）。
+
+ソースは `url` または `tiles` のどちらか一方で指定します。TileJSON の URL には HTTPS を使います。
+スタイルに直接書く場合も TileJSON の中に書く場合も、`tiles` にはタイル URL を 1 つだけ指定します。
 
 ### OpenFreeMap
 
@@ -215,19 +220,31 @@ model.LoadStateChanged += (_, e) =>
     var failures = string.Join(" / ", e.Failures.Select(f =>
         f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
+    // Problem は 0.1.0-preview.1 では使えません。
+    if (e.Failures.Any(f => f.Problem == MapLoadProblem.AccessDenied))
+        Title += " アプリの設定画面を開いて認証情報を更新してください。";
 };
 ```
 
 状態は `Loading`・`Loaded`・`PartiallyLoaded`・`Failed` のどれかです。`PartiallyLoaded` は、地図は出ているが
-欠けているものがある、という意味です。失敗ごとに、何の種類の資源だったかと、分かればどのソース（`SourceId`）かが入っています。
+欠けているものがある、という意味です。失敗ごとに、何の種類の資源だったかと、分かればどのソース（`SourceId`）かが入っています。処理の分岐には `Problem`、英語の説明には `Reason` を使えます。
+層が定義されていないソースを参照していて、ほかの内容を読み込めた場合は、`PartiallyLoaded` と
+`Problem == MapLoadProblem.UndefinedSource` が通知されます。
+すべての層が未定義のソースを参照し、ソースも背景もないスタイルは、同じ理由で `Failed` になります。
+`0.1.0-preview.1` では、`Problem` とこの未定義ソースの通知は利用できません。
 
 Mosaica は、ラスタ・raster-dem・GeoJSON・画像・動画のソースを描きません。それらと一緒に Mosaica が読めるベクトルの
 ソースもあるスタイルは、未対応のソースとそれを使う層を除いて読み込み、`PartiallyLoaded`（`Source` の失敗）を知らせます。
 未対応のソースを含み、読めるベクトルのソースが 1 つも残らないスタイルは、読み込みに失敗します。
 ソースが無く背景だけのスタイルは読み込めます。何を飛ばしたかと理由は
-`MapStyle.SkippedSources` と `MapStyle.SkippedLayers` で分かります。Mosaica が対応していない描き方の指定
+`MapStyle.SkippedSources` と `MapStyle.SkippedLayers` で分かります。`StyleUri` で読み込んだ場合は、UI スレッドで
+`map.AppliedMapStyle?.SkippedLayers` または `map.AppliedMapStyle?.SkippedSources` を読みます。
+`AppliedMapStyle` は最後に適用したスタイルを保持し、層とソースの名前をスタイルに書かれたまま返します。
+`AppliedMapStyle` は `0.1.0-preview.1` では利用できません。
+
+Mosaica が対応していない描き方の指定
 （paint・layout）は、その層ごと飛ばして `SkippedLayers` に入る場合と、指定だけ無視して既定の描き方にする場合があります。
-どちらも読み込みの状態は変えません。
+どちらも読み込みの状態は変えません。地図に何も出ない場合は、層の `source-layer` 名も確かめてください。
 
 `CameraChanged` は、動かしたり拡大縮小したりした前と後の、中心とズームを知らせます。
 

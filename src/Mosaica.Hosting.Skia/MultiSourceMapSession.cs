@@ -890,17 +890,23 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 var retryRemaining = false;
                 foreach (var (branch, capture) in captures)
                 {
-                    bool failed = false;
+                    MapLoadProblem? problem = null;
                     foreach (var outcome in capture.Outcomes)
                     {
                         retryRemaining |= outcome.RetryRemaining;
                         if (outcome.Outcome is TileLoadOutcomeKind.PermanentFailure or TileLoadOutcomeKind.TransientFailure
                             or TileLoadOutcomeKind.DecodeFailure or TileLoadOutcomeKind.PrepareFailure or TileLoadOutcomeKind.Faulted)
-                            failed = true;
+                        {
+                            var tileProblem = outcome.HttpStatusCode is int status && status is < 200 or > 299
+                                ? MapLoadProblemClassifier.ClassifyHttpStatus(status)
+                                : MapLoadProblemClassifier.Classify(outcome.Exception);
+                            problem = problem is null || problem == tileProblem ? tileProblem : MapLoadProblem.Unspecified;
+                        }
                         else if (outcome.Outcome is not (TileLoadOutcomeKind.Ready or TileLoadOutcomeKind.NoData))
                             tilesSettled = false;
                     }
-                    if (failed) failures.Add(new(MapLoadFailureKind.Tile, branch.Binding.Identity.SourceId));
+                    if (problem is { } branchProblem)
+                        failures.Add(new(MapLoadFailureKind.Tile, branch.Binding.Identity.SourceId, branchProblem));
                 }
                 notificationSettled = tilesSettled;
                 terminalWithoutDrawable = tilesSettled && failures.Count > 0
@@ -1105,9 +1111,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
             if (notificationSettled && failures is not null)
             {
-                var skipped = style.UnsupportedSources;
-                for (int i = 0; i < skipped.Count; i++)
-                    failures.Add(new(MapLoadFailureKind.Source, skipped[i].UnsupportedSourceId));
+                foreach (var skipped in style.UnsupportedSources)
+                    failures.Add(new(MapLoadFailureKind.Source, skipped.UnsupportedSourceId, MapLoadProblem.UnsupportedSourceType));
+                MapContentAssembler.AddUndefinedSourceFailures(failures, style);
                 frame.LoadFailures = failures.ToArray();
             }
             if (complete)
@@ -1124,7 +1130,11 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
         catch (FrameAssetsUnavailableException)
         {
             rollback.ThrowIfFailed(rollback.Rollback(null, LabelPresentationTerminalReason.FrameBuildAborted));
-            if (terminalWithoutDrawable) ObserveCurrentFailure(failures!);
+            if (terminalWithoutDrawable)
+            {
+                MapContentAssembler.AddUndefinedSourceFailures(failures!, style);
+                ObserveCurrentFailure(failures!);
+            }
             return null;
         }
         catch (Exception exception)

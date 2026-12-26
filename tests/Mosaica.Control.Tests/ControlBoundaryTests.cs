@@ -56,7 +56,7 @@ public sealed class ControlBoundaryTests
             "Property:Revision", "Property:SourceGaps", "Property:SupplementalEntry");
         AssertMembers<AttributionSourceGap>("Property:Reason", "Property:SourceId");
         AssertMembers<MapCameraChangedEventArgs>("Property:Current", "Property:Previous");
-        AssertMembers<MapLoadFailure>("Property:Kind", "Property:Reason", "Property:SourceId");
+        AssertMembers<MapLoadFailure>("Property:Kind", "Property:Problem", "Property:Reason", "Property:SourceId");
         AssertMembers<MapLoadStateChangedEventArgs>("Property:Failures", "Property:State");
         Assert.Equal(new[] { "Missing", "Unreadable" }, Enum.GetNames<AttributionSourceGapReason>());
         AssertMembers<MapSnapshotChangedEventArgs>("Property:Current", "Property:Previous");

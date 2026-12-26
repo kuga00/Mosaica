@@ -47,7 +47,9 @@ internal static class TileJsonMapSourceBinding
                 StringComparison.Ordinal)))
             throw new ArgumentException("The style source URL does not match the TileJSON request URI.", nameof(document));
         if (document.Tiles.Count != 1)
-            throw new NotSupportedException("Exactly one TileJSON tile template is supported.");
+            throw ResourceLoadExceptionInfo.Mark(
+                new NotSupportedException("Exactly one TileJSON tile template is supported."),
+                document.Tiles.Count > 1 ? ResourceLoadIssue.MultipleTileUrls : ResourceLoadIssue.Unspecified);
         if (!string.Equals(document.Scheme, "xyz", StringComparison.Ordinal))
             throw new NotSupportedException("Only the xyz TileJSON scheme is supported.");
 

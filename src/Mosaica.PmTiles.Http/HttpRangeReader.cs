@@ -316,13 +316,12 @@ internal sealed class HttpRangeReader : IRandomAccessReader
 
     private int HandleNonPartialStatus(HttpResponseMessage response)
     {
-        var outcome = HttpRangeStatusClassifier.Classify((int)response.StatusCode);
-        throw outcome == HttpRangeOutcome.Transient
-            ? new PmTilesTransportException(
-                $"The HTTP server returned status {(int)response.StatusCode}.",
-                isTransient: true)
-            : Permanent(
-                $"The HTTP server returned status {(int)response.StatusCode}; a 206 response is required.");
+        var statusCode = (int)response.StatusCode;
+        var isTransient = HttpRangeStatusClassifier.Classify(statusCode) == HttpRangeOutcome.Transient;
+        var message = isTransient
+            ? $"The HTTP server returned status {statusCode}."
+            : $"The HTTP server returned status {statusCode}; a 206 response is required.";
+        throw new PmTilesTransportException(message, isTransient) { HttpStatusCode = statusCode };
     }
 
     private bool IsLengthCompatible(long candidate)

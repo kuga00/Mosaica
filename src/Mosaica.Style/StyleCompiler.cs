@@ -50,7 +50,13 @@ internal static class StyleCompiler
         var version = Required(properties, "version", "$");
         if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var versionNumber) || versionNumber != 8)
         {
-            throw Error(StyleErrorCode.Unsupported, "version", "Only style version 8 is supported.");
+            throw new StyleCompileException(StyleErrorCode.Unsupported, "version", "Only style version 8 is supported.")
+            {
+                LoadIssue = version.ValueKind == JsonValueKind.Number
+                    && version.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') < 0
+                    ? StyleLoadIssue.UnsupportedVersion
+                    : StyleLoadIssue.InvalidVersion,
+            };
         }
 
         var sourcesElement = Required(properties, "sources", "$");
@@ -201,17 +207,20 @@ internal static class StyleCompiler
             var type = RequiredString(properties, "type", path);
             if (!string.Equals(type, "vector", StringComparison.Ordinal))
             {
-                throw Error(StyleErrorCode.Unsupported, $"{path}.type", "Only vector sources are supported.");
+                throw new StyleCompileException(StyleErrorCode.Unsupported, $"{path}.type", "Only vector sources are supported.")
+                {
+                    SkipReason = StyleSkipReason.UnsupportedSourceType,
+                };
             }
 
             var url = OptionalNonBlankString(properties, "url", path);
             var tiles = ParseTiles(properties, path);
             if (url is null && tiles.Count == 0)
             {
-                throw Error(
-                    StyleErrorCode.InvalidValue,
-                    path,
-                    "A vector source must provide url, tiles, or both.");
+                throw new StyleCompileException(StyleErrorCode.InvalidValue, path, "A vector source must provide url, tiles, or both.")
+                {
+                    LoadIssue = StyleLoadIssue.MissingSourceReference,
+                };
             }
 
             var hasExplicitMinZoom = properties.ContainsKey("minzoom");
@@ -267,7 +276,11 @@ internal static class StyleCompiler
                 exception.JsonPath,
                 exception.Message,
                 RecoveryScope.Source,
-                DiagnosticDisposition.SkipSource));
+                DiagnosticDisposition.SkipSource)
+            {
+                LoadIssue = exception.LoadIssue,
+                SkipReason = exception.SkipReason,
+            });
             return null!;
         }
     }
@@ -381,6 +394,7 @@ internal static class StyleCompiler
                 {
                     SkippedLayerId = skippedId ??= layerElement.GetProperty("id").GetString(),
                     LayerIndex = index,
+                    UndefinedSourceId = d.UndefinedSourceId,
                     SkippedType = skippedType ??= layerElement.GetProperty("type").GetString(),
                     SkipReason = d.SkipReason != StyleSkipReason.Other ? d.SkipReason : d.Code switch
                     {
@@ -548,7 +562,7 @@ internal static class StyleCompiler
                 $"{path}.source",
                 $"Source '{sourceId}' is not defined.",
                 RecoveryScope.Layer,
-                DiagnosticDisposition.SkipLayer));
+                DiagnosticDisposition.SkipLayer) { UndefinedSourceId = sourceId });
             return null;
         }
 

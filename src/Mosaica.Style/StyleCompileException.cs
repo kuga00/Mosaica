@@ -14,6 +14,9 @@ internal sealed class StyleCompileException : Exception
         JsonPath = jsonPath;
     }
 
+    internal StyleSkipReason SkipReason { get; init; }
+    internal StyleLoadIssue LoadIssue { get; init; }
+
     /// <summary>Gets the category of failure.</summary>
     public StyleErrorCode Code { get; }
 
@@ -22,6 +25,16 @@ internal sealed class StyleCompileException : Exception
     /// Child locations are root-relative and omit <c>$.</c>; the document root itself is <c>$</c>.
     /// </summary>
     public string JsonPath { get; }
+}
+
+internal enum StyleLoadIssue
+{
+    None,
+    InvalidVersion,
+    UnsupportedVersion,
+    MissingSourceReference,
+    MultipleTileUrls,
+    InsecureTileJsonUrl,
 }
 
 /// <summary>Identifies categories of style compilation failure.</summary>

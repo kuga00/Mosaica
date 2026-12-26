@@ -216,8 +216,9 @@ internal sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
 
         if (header.RootDirectoryLength > options.MaxCompressedBytes)
         {
-            throw new PmTilesArchiveException(
-                "The compressed root directory exceeds the configured size limit.");
+            throw ResourceLoadExceptionInfo.Mark(
+                new PmTilesArchiveException("The compressed root directory exceeds the configured size limit."),
+                ResourceLoadIssue.Unspecified);
         }
 
         var rootEnd = checked(header.RootDirectoryOffset + header.RootDirectoryLength);
@@ -247,8 +248,9 @@ internal sealed class PmTilesTileSource : IMvtTileSource, IAsyncDisposable
         else
         {
             if (header.JsonMetadataLength > options.MaxCompressedBytes)
-                throw new PmTilesArchiveException(
-                    "The compressed metadata exceeds the configured size limit.");
+                throw ResourceLoadExceptionInfo.Mark(
+                    new PmTilesArchiveException("The compressed metadata exceeds the configured size limit."),
+                    ResourceLoadIssue.Unspecified);
             compressedMetadata = new byte[checked((int)header.JsonMetadataLength)];
             await reader.ReadExactAsync(
                     header.JsonMetadataOffset,

@@ -32,6 +32,8 @@ internal sealed class PmTilesTransportException : IOException
         IsTransient = isTransient;
     }
 
+    internal int? HttpStatusCode { get; init; }
+
     /// <summary>Whether the transport failure is eligible for retry.</summary>
     public bool IsTransient { get; }
 }

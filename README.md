@@ -14,8 +14,10 @@ Map shown: [OpenFreeMap](https://openfreemap.org/) liberty style.
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap
 ([copyright](https://www.openstreetmap.org/copyright)).
 
-> **Preview.** This is `0.1.0-preview.1`, the first public preview. The API may
+> **Preview.** `0.1.0-preview.1` is the first public preview. The API may
 > change before 1.0.
+>
+> This page describes the development version and may include APIs that are not in the released package. If you use `0.1.0-preview.1`, read [the documentation for that version](https://github.com/kuga00/Mosaica/tree/v0.1.0-preview.1).
 
 ## What it does
 
@@ -83,6 +85,8 @@ or from a provider you choose, and each provider has its own terms.
 
 ## Limits
 
+- Specify a source with either `url` or `tiles`. TileJSON URLs must use HTTPS.
+  When you specify `tiles` in a style or in TileJSON, include exactly one tile URL.
 - Raster and raster-dem sources, GeoJSON, image and video sources are skipped
   with their layers. If the style also has vector sources Mosaica can read, it
   still loads and the map reports `PartiallyLoaded` with a `Source` failure; if

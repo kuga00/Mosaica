@@ -1,3 +1,4 @@
+using Mosaica.Control;
 using Mosaica.Style;
 using System.Text.RegularExpressions;
 
@@ -10,8 +11,15 @@ public sealed class MapStyleLoadException : Exception
     internal MapStyleSourcePlanFailure? SourceFailure { get; }
 
     internal MapStyleLoadException(Uri? uri, bool reading, Exception cause)
-        : base(reading ? "The map style could not be read." : "The map style is invalid or unsupported.")
+        : this(uri, reading, cause, MapLoadProblemClassifier.Classify(cause))
     {
+    }
+
+    private MapStyleLoadException(Uri? uri, bool reading, Exception cause, MapLoadProblem problem)
+        : base(MapLoadProblemMessages.Get(problem)
+            ?? (reading ? "The map style could not be read." : "The map style is invalid or unsupported."))
+    {
+        Problem = problem;
         SourceFailure = cause as MapStyleSourcePlanFailure;
         Cause = SourceFailure?.InnerException ?? cause;
         StyleUri = uri?.Scheme switch
@@ -27,6 +35,9 @@ public sealed class MapStyleLoadException : Exception
             JsonPath = path;
         // Never put the raw cause in InnerException, Data, or the message.
     }
+
+    /// <summary>The reason the style could not be loaded, if known.</summary>
+    public MapLoadProblem Problem { get; }
 
     /// <summary>A redacted URI retaining only the scheme, or null when unavailable.</summary>
     public Uri? StyleUri { get; }

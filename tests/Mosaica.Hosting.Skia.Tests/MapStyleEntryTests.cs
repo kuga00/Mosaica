@@ -558,6 +558,63 @@ public sealed class MapStyleEntryTests
             MapStyle.LoadAsync(uri, cancellationToken: new CancellationToken(true)).AsTask());
     }
 
+    [Theory]
+    [InlineData("{", MapLoadProblem.InvalidContent)]
+    [InlineData("""{"version":7,"sources":{},"layers":[]}""", MapLoadProblem.UnsupportedStyleVersion)]
+    [InlineData("""{"version":8.5,"sources":{},"layers":[]}""", MapLoadProblem.InvalidStyle)]
+    [InlineData("""{"version":8,"sources":{}}""", MapLoadProblem.InvalidStyle)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"raster"}},"layers":[]}""", MapLoadProblem.UnsupportedSourceType)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector","tiles":["https://private.example/private-path/{z}/{x}/{y}","tile"]}},"layers":[]}""", MapLoadProblem.MultipleTileUrls)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector","url":"http://private.example/private-path"}},"layers":[]}""", MapLoadProblem.InsecureTileJsonUrl)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector","url":"http://private.example/private-path#fragment"}},"layers":[]}""", MapLoadProblem.Unspecified)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector","url":"http://private.example/private-path","tiles":["one","two"]}},"layers":[]}""", MapLoadProblem.Unspecified)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector","url":"ftp://private.example/private-path"}},"layers":[]}""", MapLoadProblem.Unspecified)]
+    [InlineData("""{"version":8,"sources":{"private-source":{"type":"vector"}},"layers":[]}""", MapLoadProblem.Unspecified)]
+    public void MapStyle_ParseReportsASafeProblem(string style, MapLoadProblem problem)
+    {
+        var failure = Assert.Throws<MapStyleLoadException>(() =>
+            MapStyle.Parse(style, new Uri("https://private.example/private-path")));
+        AssertSafeProblem(failure, problem);
+    }
+
+    [Theory]
+    [InlineData(400, MapLoadProblem.Unspecified)]
+    [InlineData(401, MapLoadProblem.AccessDenied)]
+    [InlineData(403, MapLoadProblem.AccessDenied)]
+    [InlineData(404, MapLoadProblem.NotFound)]
+    [InlineData(408, MapLoadProblem.Unavailable)]
+    [InlineData(410, MapLoadProblem.NotFound)]
+    [InlineData(429, MapLoadProblem.Unavailable)]
+    [InlineData(503, MapLoadProblem.Unavailable)]
+    public async Task MapStyle_LoadReportsASafeHttpProblem(int status, MapLoadProblem problem)
+    {
+        var uri = new Uri("https://private.example/private-path");
+        using var client = new HttpClient(new HttpFake((_, _) => ValueTask.FromResult(
+            new HttpResponseMessage((HttpStatusCode)status)
+            {
+                ReasonPhrase = "private-body",
+                Content = new StringContent("private-body"),
+            })));
+        var failure = await Assert.ThrowsAsync<MapStyleLoadException>(() =>
+            MapStyle.LoadAsync(uri, new() { HttpClient = client }).AsTask());
+        AssertSafeProblem(failure, problem);
+    }
+
+    private static void AssertSafeProblem(MapStyleLoadException failure, MapLoadProblem problem)
+    {
+        Assert.Equal(problem, failure.Problem);
+        foreach (var text in new[] { failure.Message, failure.ToString() })
+        {
+            Assert.DoesNotContain("private.example", text);
+            Assert.DoesNotContain("private-path", text);
+            Assert.DoesNotContain("private-body", text);
+            Assert.DoesNotContain("private-source", text);
+        }
+        Assert.Null(failure.InnerException);
+        Assert.Empty(failure.Data);
+        Assert.Equal(new Uri("https://redacted.invalid/"), failure.StyleUri);
+    }
+
     private const string TileJson = """{"tiles":["https://maps.example/tiles/{z}/{x}/{y}"],"attribution":"Fixture"}""";
     private static string Style(string fields, string type = "vector", bool assets = false, string? customSources = null) =>
         "{\"version\":8,\"sources\":{" + (customSources ?? ("\"v\":{\"type\":\"" + type + "\"," + fields + "}")) + "}," +

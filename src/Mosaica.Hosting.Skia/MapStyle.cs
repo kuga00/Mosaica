@@ -137,7 +137,7 @@ public sealed class MapStyle
             {
                 if (!MapResourceRouter.IsHttp(effective) || effective.Fragment.Length != 0
                     || styleUri.Scheme == "https" && effective.Scheme != "https")
-                    throw new HttpRequestException("The style response reported an unsupported final URI.");
+                    throw new HttpRequestException(HttpRequestError.InvalidResponse, "The style response reported an unsupported final URI.");
                 basis = effective;
             }
             var length = response.Content.Headers.ContentLength;
@@ -199,7 +199,11 @@ public sealed class MapStyle
             if (skipped is null && context.Style.Sources.Count == 0)
                 skipped = context.Style.UnsupportedSources.FirstOrDefault();
             if (skipped is not null)
-                throw new StyleCompileException(skipped.Code, skipped.JsonPath, skipped.Message);
+                throw new StyleCompileException(skipped.Code, skipped.JsonPath, skipped.Message)
+                {
+                    LoadIssue = skipped.LoadIssue,
+                    SkipReason = skipped.SkipReason,
+                };
             if (context.Style.Glyphs is { } glyph) _ = MapResourceRouter.Resolve(glyph, basis);
             if (context.Style.Sprite is { } sprite) _ = MapResourceRouter.Resolve(sprite, basis);
             var plans = context.Style.Sources.Select(s => MapStyleSourcePlan.Create(s, basis)).ToArray();
@@ -235,7 +239,8 @@ public sealed class MapStyle
     }
 
     private static InvalidDataException StyleTooLarge() =>
-        new($"The style document exceeds the {MaxStyleBytes}-byte limit.");
+        ResourceLoadExceptionInfo.Mark(new InvalidDataException($"The style document exceeds the {MaxStyleBytes}-byte limit."),
+            ResourceLoadIssue.Unspecified);
 
     private sealed class StyleBuffer(int capacity) : Stream
     {
@@ -300,13 +305,21 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
     internal static MapStyleSourcePlan Create(StyleSourceDeclaration source, Uri? basis)
     {
         MapLoadFailureKind? sourceFailure = null;
+        var issue = StyleLoadIssue.None;
         try
         {
             var descriptor = source.Reference;
             var url = descriptor.SingleReference;
             var count = descriptor.TileTemplates.Count;
             if (count > 1 || url is not null && count > 0)
+            {
+                if (url is null)
+                {
+                    sourceFailure = MapLoadFailureKind.Style;
+                    issue = StyleLoadIssue.MultipleTileUrls;
+                }
                 throw new NotSupportedException("Use exactly one source URL or one tile template, not both.");
+            }
             var raw = url ?? (count == 1 ? descriptor.TileTemplates[0] : throw new ArgumentException("Missing source reference."));
             if (raw.StartsWith(ArchiveScheme, StringComparison.OrdinalIgnoreCase))
             {
@@ -331,7 +344,14 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
             {
                 var uri = MapResourceRouter.Resolve(url, basis);
                 if (uri.Scheme != "https" || uri.Fragment.Length != 0)
+                {
+                    if (uri.Scheme == "http" && uri.Fragment.Length == 0)
+                    {
+                        sourceFailure = MapLoadFailureKind.Style;
+                        issue = StyleLoadIssue.InsecureTileJsonUrl;
+                    }
                     throw new NotSupportedException("TileJSON requires an absolute HTTPS URI without a fragment.");
+                }
                 return new(source, MapStyleSourceKind.TileJson, uri, null);
             }
             var template = ResolveTemplate(raw, basis);
@@ -340,7 +360,10 @@ internal sealed record MapStyleSourcePlan(StyleSourceDeclaration Source, MapStyl
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or UriFormatException)
         {
-            var cause = new StyleCompileException(StyleErrorCode.Unsupported, $"sources.{source.Id}", ex.Message, ex);
+            var cause = new StyleCompileException(StyleErrorCode.Unsupported, $"sources.{source.Id}", ex.Message, ex)
+            {
+                LoadIssue = issue,
+            };
             if (sourceFailure is { } kind) throw new MapStyleSourcePlanFailure(source.Id, kind, cause);
             throw cause;
         }

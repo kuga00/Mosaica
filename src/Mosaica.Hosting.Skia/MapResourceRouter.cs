@@ -132,7 +132,7 @@ internal sealed class RoutedTileJsonTransport(MapResourceRouter router) : ITileJ
     public async ValueTask<TileJsonTransportResponse> SendAsync(Uri requestUri, CancellationToken cancellationToken)
     {
         var physical = router.Map(requestUri);
-        if (physical.Scheme == "http") throw new HttpRequestException("A TileJSON mapping cannot downgrade HTTPS to HTTP.");
+        if (physical.Scheme == "http") throw new HttpRequestException(HttpRequestError.InvalidResponse, "A TileJSON mapping cannot downgrade HTTPS to HTTP.");
         using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
         var response = await router.FetchAsync(MapResourceKind.TileJson, request, physical, cancellationToken)
             .ConfigureAwait(false);
@@ -140,7 +140,7 @@ internal sealed class RoutedTileJsonTransport(MapResourceRouter router) : ITileJ
         {
             var effective = response.RequestMessage?.RequestUri;
             if (effective is null || !physical.Equals(effective))
-                throw new HttpRequestException("The TileJSON transport did not report the expected physical hop.");
+                throw new HttpRequestException(HttpRequestError.InvalidResponse, "The TileJSON transport did not report the expected physical hop.");
             var content = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             return new((int)response.StatusCode, requestUri, response.Headers.Location,
                 response.Headers.ETag?.ToString() ?? response.Content.Headers.LastModified?.ToString("R", CultureInfo.InvariantCulture),

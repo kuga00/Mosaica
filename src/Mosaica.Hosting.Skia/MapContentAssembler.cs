@@ -29,6 +29,7 @@ internal static class MapContentAssembler
         var hasNetworkTileSource = false;
         string? sourceId = null;
         var failureKind = MapLoadFailureKind.Style;
+        List<MapLoadFailure>? undefinedSources = null;
         try
         {
             var tileClient = Track(router.CreateClient(MapResourceKind.Tile), owned);
@@ -90,17 +91,42 @@ internal static class MapContentAssembler
                 assets.Add(MapAssetBinding.CreateCaller(AttributionResourceKind.Sprite, sprite, sprite, AttributionResourceOriginKind.Uri, []));
             var runtime = new StyleRuntimeBinding(style.Context, new RoutedStyleAssetResolver(glyphClient, spriteClient, router.Retry),
                 glyphPaddingX: MapLibreGlyphPadding, glyphPaddingY: MapLibreGlyphPadding);
-            var content = MapContent.FromStyle(bindings, MapStyleBinding.Create(compiled, []), runtime, assets,
-                style.SupplementalEntry, hasNetworkTileSource);
+            var styleBinding = MapStyleBinding.Create(compiled, []);
+            MapContent content;
+            try
+            {
+                content = MapContent.FromStyle(bindings, styleBinding, runtime, assets,
+                    style.SupplementalEntry, hasNetworkTileSource);
+            }
+            catch (ArgumentException cause) when (cause.ParamName == nameof(MapContent.Sources)
+                && compiled.Sources.Count == 0 && compiled.Backgrounds.Count == 0 && compiled.Layers.Count == 0
+                && compiled.Diagnostics.Where(d => d.Disposition == DiagnosticDisposition.SkipLayer)
+                    .All(d => d.UndefinedSourceId is not null))
+            {
+                var failures = new List<MapLoadFailure>();
+                AddUndefinedSourceFailures(failures, compiled);
+                if (failures.Count != 0) undefinedSources = failures;
+                throw;
+            }
             token.ThrowIfCancellationRequested();
-            return new(content, owned);
+            return new(content, owned, style);
         }
         catch (Exception cause) when (!MapStyle.IsFatal(cause))
         {
             try { await OwnedMapContent.DisposeResourcesAsync(owned).ConfigureAwait(false); }
             catch (Exception cleanup) when (!MapStyle.IsFatal(cleanup)) { System.Diagnostics.Debug.WriteLine(cleanup.GetType().Name); }
             token.ThrowIfCancellationRequested();
-            throw new MapStylePreparationFailure(sourceId, failureKind, cause);
+            throw new MapStylePreparationFailure(sourceId, failureKind, cause) { UndefinedSources = undefinedSources };
+        }
+    }
+
+    internal static void AddUndefinedSourceFailures(List<MapLoadFailure> failures, CompiledStyle style)
+    {
+        var sourceIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var diagnostic in style.Diagnostics)
+        {
+            if (diagnostic.UndefinedSourceId is { } sourceId && sourceIds.Add(sourceId))
+                failures.Add(new(MapLoadFailureKind.Style, sourceId, MapLoadProblem.UndefinedSource));
         }
     }
 
@@ -139,6 +165,7 @@ internal sealed class MapStylePreparationFailure(string? sourceId, MapLoadFailur
 {
     internal string? SourceId { get; } = sourceId;
     internal MapLoadFailureKind Kind { get; } = kind;
+    internal IReadOnlyList<MapLoadFailure>? UndefinedSources { get; init; }
 }
 
 // The desired model state and the session can hold the same resource bundle.
@@ -150,10 +177,13 @@ internal sealed class OwnedMapContent : IAsyncDisposable
     private int _references = 1;
     private int _desiredEnded;
 
-    internal OwnedMapContent(MapContent content, IReadOnlyList<object> resources)
+    internal MapStyle Style { get; }
+
+    internal OwnedMapContent(MapContent content, IReadOnlyList<object> resources, MapStyle style)
     {
         Content = content;
         _resources = resources;
+        Style = style;
         Owners.Add(content, this);
     }
 

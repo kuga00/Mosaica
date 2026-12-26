@@ -56,6 +56,8 @@ internal sealed class StyleDiagnostic
     public string Message { get; }
     public RecoveryScope Scope { get; }
     public DiagnosticDisposition Disposition { get; }
+    internal StyleLoadIssue LoadIssue { get; init; }
+    internal string? UndefinedSourceId { get; init; }
     internal string? UnsupportedSourceId { get; init; }
     internal string? SkippedType { get; init; }
     internal string? SkippedLayerId { get; init; }

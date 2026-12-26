@@ -2,6 +2,8 @@
 
 [日本語](GETTING_STARTED.ja.md)
 
+> This page describes the development version and may include APIs that are not in the released package. If you use `0.1.0-preview.1`, read [the documentation for that version](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/GETTING_STARTED.md).
+
 This guide goes from an empty Avalonia app to a map, then adds local files,
 shapes, clicks, load state and attribution. Everything here uses the public
 API of the `Mosaica.Avalonia` package.
@@ -82,6 +84,9 @@ A style decides what the map looks like and where its tiles, fonts and icons
 come from. Use a style URL that the provider publishes; a made-up URL or key
 does not work. Each provider has its own terms; read them before you ship. Keep
 the provider's attribution visible on the map (see section 6).
+
+Specify a source with either `url` or `tiles`. TileJSON URLs must use HTTPS.
+When you specify `tiles` in a style or in TileJSON, include exactly one tile URL.
 
 ### OpenFreeMap
 
@@ -247,13 +252,21 @@ model.LoadStateChanged += (_, e) =>
     var failures = string.Join(" / ", e.Failures.Select(f =>
         f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
+    // Problem is not available in 0.1.0-preview.1.
+    if (e.Failures.Any(f => f.Problem == MapLoadProblem.AccessDenied))
+        Title += " Open the app settings to update your credentials.";
 };
 ```
 
 The state is `Loading`, `Loaded`, `PartiallyLoaded` or `Failed`.
 `PartiallyLoaded` means the map is shown but something is missing; each
 failure says what kind of resource it was and, when known, which source
-(`SourceId`).
+(`SourceId`). Use `Problem` for programmatic decisions and `Reason` for an
+English explanation. When a layer names an undefined source, the map reports
+`PartiallyLoaded` with `Problem == MapLoadProblem.UndefinedSource` if the other
+content loads successfully. A style whose layers all refer to undefined sources
+and that has no sources or background reports `Failed` with the same reason.
+`Problem` and this reporting for undefined sources are unavailable in `0.1.0-preview.1`.
 
 Mosaica does not draw raster, raster-dem, GeoJSON, image or video sources. A
 style that has them and also has vector sources Mosaica can read loads
@@ -262,9 +275,15 @@ without those sources and their layers, and reports `PartiallyLoaded` with a
 source left fails to load. A style with no sources at all, showing only a
 background, is fine.
 `MapStyle.SkippedSources` and `MapStyle.SkippedLayers` list what was skipped
-and why. A paint or layout property that Mosaica does not support either makes
+and why. With `StyleUri`, read these lists on the UI thread through
+`map.AppliedMapStyle?.SkippedLayers` and `map.AppliedMapStyle?.SkippedSources`.
+`AppliedMapStyle` keeps the last applied style and exposes layer and source
+names as written in the style. `AppliedMapStyle` is unavailable in `0.1.0-preview.1`.
+
+A paint or layout property that Mosaica does not support either makes
 it skip the layer, which then appears in `SkippedLayers`, or is ignored and
-drawn with a default; neither changes the load state.
+drawn with a default. Neither changes the load state.
+If the map is blank, also check the layer's `source-layer` name.
 
 `CameraChanged` reports the center and zoom before and after each pan or zoom.
 

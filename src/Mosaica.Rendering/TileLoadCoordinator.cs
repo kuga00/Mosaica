@@ -658,7 +658,8 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                                 TileLoadOutcome.NoData(noData.Reason)));
                             break;
                         case MvtFetchResult.TransientFailure transient:
-                            var failure = TileLoadOutcome.Transient(transient.Failure, transient.Metadata?.RetryAfter);
+                            var failure = TileLoadOutcome.Transient(transient.Failure, transient.Metadata?.RetryAfter,
+                                transient.Metadata?.HttpStatusCode);
                             if (attempt is not null)
                             {
                                 if (!_retries.TryGetValue(key, out var waiting))
@@ -678,7 +679,7 @@ internal sealed class TileLoadCoordinator<TPrepared> : IAsyncDisposable
                         case MvtFetchResult.PermanentFailure permanent:
                             actions.Merge(FinishItemLocked(
                                 key,
-                                TileLoadOutcome.Permanent(permanent.Failure)));
+                                TileLoadOutcome.Permanent(permanent.Failure, permanent.Metadata?.HttpStatusCode)));
                             break;
                         default:
                             actions.Merge(FaultLocked(new InvalidOperationException(

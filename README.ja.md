@@ -14,7 +14,9 @@ https://github.com/user-attachments/assets/cccb6d1e-b6c4-40a3-8f61-008ee411d941
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap
 （[著作権](https://www.openstreetmap.org/copyright)）。
 
-> **プレビュー版です。** 最初の公開プレビュー `0.1.0-preview.1` です。1.0 までに API が変わることがあります。
+> **プレビュー版です。** `0.1.0-preview.1` は最初の公開プレビューです。1.0 までに API が変わることがあります。
+>
+> このページは開発中の内容で、公開済みのパッケージにない API を含むことがあります。`0.1.0-preview.1` を使う場合は、[その版の文書](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/README.ja.md)を読んでください。
 
 ## できること
 
@@ -73,6 +75,8 @@ Mosaica は地図のデータを含みません。スタイル・タイル・文
 
 ## 制限
 
+- ソースは `url` または `tiles` のどちらか一方で指定します。TileJSON の URL には HTTPS を使います。
+  スタイルに直接書く場合も TileJSON の中に書く場合も、`tiles` にはタイル URL を 1 つだけ指定します。
 - ラスタ・raster-dem・GeoJSON・画像・動画のソースは、その層ごと飛ばします。Mosaica が読めるベクトルのソースもあるスタイルなら
   読み込めて、状態は `PartiallyLoaded`（`Source` の失敗）になります。読めるベクトルのソースが 1 つも残らなければ、読み込みは失敗します。
   OpenFreeMap の liberty には地形の陰影のラスタが 1 つあるので、`PartiallyLoaded` になります。

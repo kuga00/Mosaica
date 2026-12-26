@@ -24,6 +24,19 @@ public sealed partial class MapControl
         set => SetValue(StyleLoadOptionsProperty, value);
     }
 
+    /// <summary>The last style applied to the map, or null before the first application or after disposal begins.</summary>
+    /// <remarks>Read this property on the UI thread. The style retains its original layer and source names.
+    /// The value describes the last applied style and may differ from the currently displayed map.</remarks>
+    public MapStyle? AppliedMapStyle
+    {
+        get
+        {
+            EnsureUiThread();
+            return _appliedMapStyle;
+        }
+    }
+
+    private MapStyle? _appliedMapStyle;
     private StyleEntryInput? _styleEntryInput;
     private MapStyleRequest? _styleRequest;
     private Guid? _latestStyleEntryRequest;
@@ -232,6 +245,7 @@ public sealed partial class MapControl
             }
             _loadContent = candidate.Content;
             model.SetContent(candidate.Content);
+            _appliedMapStyle = candidate.Style;
             var previous = _styleEntryContent;
             _styleEntryContent = candidate;
             LatestStyleEntryFailure = null;
@@ -250,13 +264,20 @@ public sealed partial class MapControl
         var detail = StyleEntryFailure.From(id, fault);
         LatestStyleEntryFailure = detail;
         if (fault is OperationCanceledException) return;
+        if (fault is MapStylePreparationFailure { UndefinedSources: { } undefinedSources })
+        {
+            QueueLoadNotification(id, MapLoadState.Failed, undefinedSources);
+            return;
+        }
         var classification = fault switch
         {
             MapStylePreparationFailure preparation => preparation.Kind,
             MapStyleLoadException { SourceFailure: { } plan } => plan.Kind,
             _ => fallback,
         };
-        QueueLoadNotification(id, MapLoadState.Failed, [new(classification, detail.SourceId)]);
+        var problem = classification == MapLoadFailureKind.Rendering
+            ? MapLoadProblem.Unspecified : MapLoadProblemClassifier.Classify(fault);
+        QueueLoadNotification(id, MapLoadState.Failed, [new(classification, detail.SourceId, problem)]);
     }
 
     private void TrackStyleTask(Task task)

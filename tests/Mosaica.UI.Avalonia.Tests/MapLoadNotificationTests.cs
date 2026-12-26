@@ -22,6 +22,336 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
     private static readonly Uri StyleAddress = new("https://fixture.test/style.json");
 
     [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(1, MapLoadFailureKind.Style, MapLoadProblem.InvalidContent, null)]
+    [InlineData(2, MapLoadFailureKind.Style, MapLoadProblem.UnsupportedStyleVersion, null)]
+    [InlineData(3, MapLoadFailureKind.Style, MapLoadProblem.InvalidStyle, null)]
+    [InlineData(4, MapLoadFailureKind.Style, MapLoadProblem.MultipleTileUrls, "roads")]
+    [InlineData(5, MapLoadFailureKind.Style, MapLoadProblem.InsecureTileJsonUrl, "roads")]
+    [InlineData(6, MapLoadFailureKind.Style, MapLoadProblem.UnsupportedSourceType, null)]
+    [InlineData(7, MapLoadFailureKind.Style, MapLoadProblem.UndefinedSource, "missing.road")]
+    [InlineData(8, MapLoadFailureKind.Style, MapLoadProblem.NotFound, null)]
+    [InlineData(9, MapLoadFailureKind.Style, MapLoadProblem.Unavailable, null)]
+    [InlineData(10, MapLoadFailureKind.Source, MapLoadProblem.NotFound, "roads")]
+    [InlineData(11, MapLoadFailureKind.Source, MapLoadProblem.MultipleTileUrls, "roads")]
+    [InlineData(12, MapLoadFailureKind.Source, MapLoadProblem.InvalidContent, "roads")]
+    [InlineData(13, MapLoadFailureKind.Source, MapLoadProblem.NotFound, "roads")]
+    [InlineData(14, MapLoadFailureKind.Source, MapLoadProblem.NotFound, "roads")]
+    [InlineData(15, MapLoadFailureKind.Tile, MapLoadProblem.AccessDenied, "roads")]
+    [InlineData(16, null, null, null)]
+    [InlineData(17, MapLoadFailureKind.Source, MapLoadProblem.Unspecified, "roads")]
+    [InlineData(18, MapLoadFailureKind.Source, MapLoadProblem.Unspecified, "roads")]
+    [InlineData(19, MapLoadFailureKind.Tile, MapLoadProblem.Unspecified, "roads")]
+    [InlineData(20, MapLoadFailureKind.Tile, MapLoadProblem.Unavailable, "roads")]
+    [InlineData(21, MapLoadFailureKind.Tile, MapLoadProblem.Unavailable, "roads")]
+    [InlineData(22, MapLoadFailureKind.Tile, MapLoadProblem.Unspecified, "roads")]
+    public Task StyleUriReportsLoadProblems(int scenario, MapLoadFailureKind? kind, MapLoadProblem? problem, string? source) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string privateHost = "private-host-marker.example";
+            const string privatePath = "private-path-marker";
+            const string privateBody = "private-body-marker";
+            const string missingLocalArchive = "pmtiles://file:///mosaica-private-path-marker/missing.pmtiles";
+            string Source(string uri) => VectorStyle($$"""{"type":"vector","url":"{{uri}}"}""");
+            var tileJson = Source($"https://{privateHost}/{privatePath}");
+            var styleJson = scenario switch
+            {
+                1 => privateBody,
+                2 => Background.Replace("\"version\":8", "\"version\":7"),
+                3 => """{"version":8,"sources":{}}""",
+                4 => VectorStyle($$"""{"type":"vector","tiles":["https://{{privateHost}}/{{privatePath}}/{z}/{x}/{y}","https://other.example/{z}/{x}/{y}"]}"""),
+                5 => Source($"http://{privateHost}/{privatePath}"),
+                6 => VectorStyle("""{"type":"raster","url":"https://private-host-marker.example/private-path-marker"}"""),
+                7 => VectorStyle(TileSource, background: true).Replace("\"source\":\"roads\"", "\"source\":\"missing.road\""),
+                13 => Source($"pmtiles://https://{privateHost}/{privatePath}"),
+                14 => Source(missingLocalArchive),
+                15 or 19 or 22 => VectorStyle(TileSource),
+                20 or 21 => VectorStyle(TileSource, background: true),
+                16 => VectorStyle(TileSource, background: true).Replace("\"type\":\"fill\"", "\"type\":\"raster\""),
+                _ => tileJson,
+            };
+            using var client = new HttpClient(new Handler((uri, _) =>
+            {
+                if (uri == StyleAddress)
+                {
+                    if (scenario == 8) return new(HttpStatusCode.NotFound) { Content = new StringContent(privateBody) };
+                    if (scenario == 9) throw new HttpRequestException(HttpRequestError.ConnectionError, privateBody);
+                    return Text(styleJson);
+                }
+
+                return scenario switch
+                {
+                    11 => Text("""{"tiles":["https://tiles.example/a/{z}/{x}/{y}","https://tiles.example/b/{z}/{x}/{y}"]}"""),
+                    12 => Text($"<html>{privateBody}</html>"),
+                    15 => new(HttpStatusCode.Forbidden) { Content = new StringContent(privateBody) },
+                    17 => new(HttpStatusCode.Redirect),
+                    18 => Text("""{"scheme":"tms","tiles":["https://tiles.example/{z}/{x}/{y}"]}"""),
+                    19 => new(HttpStatusCode.BadRequest),
+                    20 => new(HttpStatusCode.OK) { Content = new StreamContent(new InterruptedTileBody(new TaskCanceledException())) },
+                    21 => new(HttpStatusCode.OK) { Content = new StreamContent(new InterruptedTileBody(
+                        new HttpIOException(HttpRequestError.ResponseEnded, privateBody))) },
+                    22 => new(HttpStatusCode.OK) { Content = new ByteArrayContent([]) { Headers = { ContentLength = 9 * 1024 * 1024 } } },
+                    _ => new(HttpStatusCode.NotFound) { Content = new StringContent(privateBody) },
+                };
+            }));
+            var map = new MapControl { StyleLoadOptions = new() { HttpClient = client } };
+            var window = TestWindow(map);
+            try
+            {
+                var expectedState = scenario switch
+                {
+                    7 or 20 or 21 => MapLoadState.PartiallyLoaded,
+                    16 => MapLoadState.Loaded,
+                    _ => MapLoadState.Failed,
+                };
+                MapStyle? appliedDuringNotification = null;
+                map.Map.LoadStateChanged += (_, e) =>
+                {
+                    if (e.State == expectedState) appliedDuringNotification = map.AppliedMapStyle;
+                };
+                window.Show();
+                map.StyleUri = StyleAddress;
+                await Pump(window, () => map.LoadState == expectedState);
+                if (kind is { } expectedKind)
+                {
+                    var failure = Assert.Single(map.LoadFailures);
+                    Assert.Equal((expectedKind, problem, source), (failure.Kind, (MapLoadProblem?)failure.Problem, failure.SourceId));
+                    if (scenario == 5) Assert.Equal("The TileJSON URL must use https.", failure.Reason);
+                    if (scenario == 15) Assert.Equal("Access was denied. Check the API key or permissions.", failure.Reason);
+                    foreach (var secret in new[] { privateHost, privatePath, privateBody })
+                    {
+                        Assert.DoesNotContain(secret, failure.Reason);
+                        Assert.DoesNotContain(secret, failure.ToString());
+                    }
+                }
+                else Assert.Empty(map.LoadFailures);
+
+                if (scenario is 7 or 16)
+                {
+                    var applied = Assert.IsType<MapStyle>(appliedDuringNotification);
+                    Assert.Same(applied, map.AppliedMapStyle);
+                    Assert.Equal(scenario == 7 ? MapStyleSkipReason.UndefinedSource : MapStyleSkipReason.UnsupportedLayerType,
+                        Assert.Single(applied.SkippedLayers).Reason);
+                }
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public Task UndefinedSourcesAreDeduplicatedBeforeRedaction(bool hasSource, bool hasValidLayer, bool tileFails) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            const string missingLayer = """{"id":"missing","type":"fill","source":"https://private.example/roads","source-layer":"v"}""";
+            var styleJson = hasSource ? VectorStyle(TileSource) : """{"version":8,"sources":{},"layers":[]}""";
+            if (hasSource && !hasValidLayer) styleJson = styleJson[..(styleJson.LastIndexOf('[') + 1)] + "]}";
+            var layersEnd = styleJson.LastIndexOf(']');
+            var missingLayers = missingLayer + "," + missingLayer.Replace("\"missing\"", "\"duplicate\"")
+                + "," + missingLayer.Replace("\"missing\"", "\"other\"").Replace("https://private.example/roads", "outside.path");
+            styleJson = styleJson.Insert(layersEnd, hasValidLayer ? "," + missingLayers : missingLayers);
+            using var client = new HttpClient(new Handler((_, _) => tileFails
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) }));
+            var map = new MapControl();
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                var previousStyle = MapStyle.Parse(Background);
+                map.SetMapStyle(previousStyle);
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var style = MapStyle.Parse(styleJson, options: new() { HttpClient = client });
+                map.SetMapStyle(style);
+                var expectedState = tileFails || !hasSource ? MapLoadState.Failed : MapLoadState.PartiallyLoaded;
+                await Pump(window, () => map.LoadState == expectedState);
+                Assert.Same(hasSource ? style : previousStyle, map.AppliedMapStyle);
+                Assert.Equal(tileFails ? 3 : 2, map.LoadFailures.Count);
+                Assert.Equal(new string?[] { null, "outside.path" },
+                    map.LoadFailures.Where(f => f.Problem == MapLoadProblem.UndefinedSource).Select(f => f.SourceId));
+                Assert.All(map.LoadFailures, f => Assert.DoesNotContain("private.example", f.Reason));
+                if (tileFails) Assert.Equal(MapLoadProblem.AccessDenied, map.LoadFailures[0].Problem);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task EmptyStyleKeepsItsOriginalFailure() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse("""{"version":8,"sources":{},"layers":[]}"""));
+                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                var failure = Assert.Single(map.LoadFailures);
+                Assert.Equal(MapLoadFailureKind.Style, failure.Kind);
+                Assert.Equal(MapLoadProblem.Unspecified, failure.Problem);
+                Assert.Null(failure.SourceId);
+                Assert.Null(map.AppliedMapStyle);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, MapLoadProblem.AccessDenied)]
+    [InlineData(HttpStatusCode.OK, MapLoadProblem.AccessDenied)]
+    [InlineData(HttpStatusCode.BadRequest, MapLoadProblem.Unspecified)]
+    public Task TileFailureProblemReflectsAllFailedTilesInTheSource(HttpStatusCode remaining, MapLoadProblem expected) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            int requests = 0;
+            var hasDrawableTiles = remaining == HttpStatusCode.OK;
+            // A vector line in layer "v", from the tile center to the right.
+            byte[] lineTile = [26, 23, 120, 2, 10, 1, 118, 18, 13, 24, 2, 34, 9, 9, 128, 32, 128, 32, 10, 128, 8, 0, 40, 128, 32];
+            using var client = new HttpClient(new Handler((_, _) =>
+                Interlocked.Increment(ref requests) == 1
+                    ? new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    : new HttpResponseMessage(remaining)
+                    {
+                        Content = hasDrawableTiles ? new ByteArrayContent(lineTile) : null,
+                    }));
+            var map = new MapControl { Zoom = 3 };
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                var style = hasDrawableTiles ? LineStyleWithRaster(null) : VectorStyle(TileSource, background: true);
+                map.SetMapStyle(MapStyle.Parse(style, options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
+                Assert.True(requests > 1);
+                Assert.True(map.CompositionDrawnRevisionForTesting > 0);
+                var failure = Assert.Single(map.LoadFailures);
+                Assert.Equal((MapLoadFailureKind.Tile, expected, "roads"), (failure.Kind, failure.Problem, failure.SourceId));
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task PmTilesTileReadReportsAccessDeniedAfterArchiveOpens() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var handler = new RetryHandler("range", 403, int.MaxValue);
+            using var client = new HttpClient(handler);
+            var map = new MapControl();
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(RetryStyle("range"), options: new() { HttpClient = client }));
+                await Pump(window, () => map.LoadState == MapLoadState.PartiallyLoaded);
+                var failure = Assert.Single(map.LoadFailures);
+                Assert.Equal((MapLoadFailureKind.Tile, MapLoadProblem.AccessDenied, "roads"),
+                    (failure.Kind, failure.Problem, failure.SourceId));
+                Assert.True(handler.Leaves > 0);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task LoadNotificationRepeatsWhenOnlyTheProblemChanges() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var model = map.Map;
+            var observed = new List<(MapLoadState, MapLoadProblem)>();
+            model.LoadStateChanged += (_, e) =>
+            {
+                if (e.Failures.Count > 0) observed.Add((e.State, e.Failures[0].Problem));
+            };
+            try
+            {
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                var previous = model.Snapshot;
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded && model.Snapshot.Content != previous.Content);
+                var current = model.Snapshot;
+                void Publish(MapSnapshot snapshot, MapLoadState state, MapLoadProblem problem) =>
+                    map.ObserveMapLoadResult(snapshot, state, [new(MapLoadFailureKind.Tile, "roads", problem)], () => true);
+                Publish(previous, MapLoadState.PartiallyLoaded, MapLoadProblem.NotFound);
+                Publish(current, MapLoadState.PartiallyLoaded, MapLoadProblem.AccessDenied);
+                Publish(current, MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable);
+                Publish(current, MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable);
+                Publish(current, MapLoadState.Failed, MapLoadProblem.AccessDenied);
+                Publish(current, MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable);
+                await Dispatcher.UIThread.InvokeAsync(() => { });
+                Assert.Equal(new[]
+                {
+                    (MapLoadState.PartiallyLoaded, MapLoadProblem.AccessDenied),
+                    (MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable),
+                    (MapLoadState.Failed, MapLoadProblem.AccessDenied),
+                }, observed);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task AppliedMapStyleChangesOnlyWhenAStyleIsAppliedOrDisposalStarts() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler((uri, _) => uri == StyleAddress
+                ? new ValueTask<HttpResponseMessage>(response.Task)
+                : ValueTask.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden))));
+            var options = new MapStyleLoadOptions { HttpClient = client };
+            var map = new MapControl { StyleLoadOptions = options };
+            var window = TestWindow(map);
+            var model = map.Map;
+            var successfulStyle = MapStyle.Parse(Background);
+            var failedStyle = MapStyle.Parse(VectorStyle(TileSource), options: options);
+            MapStyle? appliedOnLoaded = null;
+            MapStyle? appliedOnFailed = null;
+            model.LoadStateChanged += (_, e) =>
+            {
+                if (e.State == MapLoadState.Loaded) appliedOnLoaded = map.AppliedMapStyle;
+                if (e.State == MapLoadState.Failed) appliedOnFailed = map.AppliedMapStyle;
+            };
+            try
+            {
+                Assert.Null(map.AppliedMapStyle);
+                window.Show();
+                map.SetMapStyle(successfulStyle);
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Same(successfulStyle, appliedOnLoaded);
+                map.StyleUri = StyleAddress;
+                await Pump(window, () => map.LoadState == MapLoadState.Loading);
+                Assert.Same(successfulStyle, map.AppliedMapStyle);
+                response.SetResult(Text("invalid JSON"));
+                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                Assert.Same(successfulStyle, appliedOnFailed);
+                map.StyleUri = null;
+                Assert.Same(successfulStyle, map.AppliedMapStyle);
+
+                map.SetMapStyle(failedStyle);
+                await Pump(window, () => map.LoadState == MapLoadState.Failed);
+                Assert.Same(failedStyle, appliedOnFailed);
+                Assert.Same(failedStyle, map.AppliedMapStyle);
+                var disposal = map.DisposeAsync();
+                Assert.Null(map.AppliedMapStyle);
+                await disposal;
+            }
+            finally
+            {
+                response.TrySetResult(Text(Background));
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    [Trait("Category", "E2E")]
     [Fact]
     public Task FirstStyleFailureIsAvailableWhenMapIsObtainedWithoutReplayingOlderEvents() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -871,7 +1201,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                 var failure = Assert.Single(model.LoadFailures);
                 Assert.Equal(MapLoadFailureKind.Source, failure.Kind);
                 Assert.Equal(expectedId, failure.SourceId);
-                Assert.Equal("A map source could not be opened.", failure.Reason);
+                Assert.Equal("The map style must use a supported vector source type.", failure.Reason);
                 Assert.True(handler.Calls > 0);
                 Assert.True(map.CompositionDrawnRevisionForTesting > 0);
 
@@ -1624,6 +1954,12 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
     }
 
     private static HttpResponseMessage Text(string json) => new(HttpStatusCode.OK) { Content = new StringContent(json) };
+
+    private sealed class InterruptedTileBody(Exception failure) : MemoryStream(new byte[] { 1 })
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Position == 0 ? base.ReadAsync(buffer, cancellationToken) : ValueTask.FromException<int>(failure);
+    }
 
     private sealed class Handler(Func<Uri, CancellationToken, ValueTask<HttpResponseMessage>> reply) : HttpMessageHandler
     {

@@ -20,7 +20,7 @@ public sealed class ShippingPublicApiTests
     [
         ("Core", "LngLat"),
         ("Style", ""), ("Rendering", ""), ("Rendering.Skia", ""),
-        ("Control", "MapModel MapCamera AttributionSnapshot AttributionEntry AttributionLink AttributionLinkKind AttributionSourceGap AttributionSourceGapReason MapOverlay MapMarker MapPolyline MapPolygon MapOverlayColor MapOverlayLineCap MapOverlayLineJoin MapMarkerAnchor MapMarkerIcon MapMarkerText MapClickedEventArgs MapLoadState MapLoadFailureKind MapLoadFailure MapLoadStateChangedEventArgs MapCameraChangedEventArgs"),
+        ("Control", "MapModel MapCamera AttributionSnapshot AttributionEntry AttributionLink AttributionLinkKind AttributionSourceGap AttributionSourceGapReason MapOverlay MapMarker MapPolyline MapPolygon MapOverlayColor MapOverlayLineCap MapOverlayLineJoin MapMarkerAnchor MapMarkerIcon MapMarkerText MapClickedEventArgs MapLoadState MapLoadFailureKind MapLoadProblem MapLoadFailure MapLoadStateChangedEventArgs MapCameraChangedEventArgs"),
         ("PmTiles", ""), ("PmTiles.Io", ""), ("PmTiles.Http", ""),
         ("Core.Http", ""), ("Style.Http", ""), ("Control.Http", ""), ("Control.PmTiles", ""),
         ("Hosting.Skia", "MapStyle MapStyleSkippedSource MapStyleSkippedLayer MapStyleSkipReason MapStyleLoadOptions IMapResourceResolver MapRangeSource MapResourceKind MapCustomAttribution MapStyleLoadException"),
@@ -54,7 +54,8 @@ public sealed class ShippingPublicApiTests
         ["MapClickedEventArgs"] = "LngLat Location {get};IReadOnlyList<MapOverlay> Overlays {get}",
         ["MapLoadState"] = EnumFields("Loading Loaded PartiallyLoaded Failed"),
         ["MapLoadFailureKind"] = EnumFields("Style Source PmTilesResolution Tile Glyph Sprite Rendering"),
-        ["MapLoadFailure"] = "MapLoadFailureKind Kind {get};String? SourceId {get};String Reason {get}",
+        ["MapLoadProblem"] = EnumFields("Unspecified NotFound AccessDenied Unavailable InvalidContent InvalidStyle UnsupportedStyleVersion UnsupportedSourceType MultipleTileUrls InsecureTileJsonUrl UndefinedSource"),
+        ["MapLoadFailure"] = "MapLoadFailureKind Kind {get};MapLoadProblem Problem {get};String? SourceId {get};String Reason {get}",
         ["MapLoadStateChangedEventArgs"] = "MapLoadState State {get};IReadOnlyList<MapLoadFailure> Failures {get}",
         ["MapCameraChangedEventArgs"] = "MapCamera Previous {get};MapCamera Current {get}",
         ["MapStyle"] = "IReadOnlyList<MapStyleSkippedSource> SkippedSources {get};IReadOnlyList<MapStyleSkippedLayer> SkippedLayers {get};static ValueTask<MapStyle> LoadAsync(Uri styleUri,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static ValueTask<MapStyle> LoadFileAsync(String absolutePath,MapStyleLoadOptions? options=null,CancellationToken cancellationToken=default);static MapStyle Parse(String json,Uri? baseUri=null,MapStyleLoadOptions? options=null)",
@@ -66,9 +67,9 @@ public sealed class ShippingPublicApiTests
         ["MapRangeSource"] = ".ctor(Int64 length,Func<Int64,Memory<Byte>,CancellationToken,ValueTask<Int32>> readAsync,IAsyncDisposable? owner=null);Int64 Length {get};ValueTask<Int32> ReadAsync(Int64 offset,Memory<Byte> destination,CancellationToken cancellationToken=default);ValueTask DisposeAsync()",
         ["MapResourceKind"] = EnumFields("Style TileJson Tile PmTilesArchive Glyph Sprite"),
         ["MapCustomAttribution"] = ".ctor();String Text {get;set};Uri? Link {get;set}",
-        ["MapStyleLoadException"] = "Uri? StyleUri {get};String? JsonPath {get}",
+        ["MapStyleLoadException"] = "Uri? StyleUri {get};String? JsonPath {get};MapLoadProblem Problem {get}",
         ["AttributionDisplayMode"] = EnumFields("Default HostProvided"),
-        ["MapControl"] = ".ctor();MapModel Map {get};Void SetMapStyle(MapStyle style);Uri? StyleUri {get;set};MapStyleLoadOptions? StyleLoadOptions {get;set};LngLat Center {get;set};Double Zoom {get;set};Double MinimumZoom {get;set};Double MaximumZoom {get;set};AttributionDisplayMode AttributionDisplayMode {get;set};AttributionSnapshot? CurrentAttribution {get};Void Render(DrawingContext context);ValueTask DisposeAsync();field static readonly StyledProperty<Uri?> StyleUriProperty;field static readonly StyledProperty<MapStyleLoadOptions?> StyleLoadOptionsProperty;field static readonly StyledProperty<LngLat> CenterProperty;field static readonly StyledProperty<Double> ZoomProperty;field static readonly StyledProperty<Double> MinimumZoomProperty;field static readonly StyledProperty<Double> MaximumZoomProperty;field static readonly StyledProperty<AttributionDisplayMode> AttributionDisplayModeProperty;field static readonly DirectProperty<MapControl,AttributionSnapshot?> CurrentAttributionProperty",
+        ["MapControl"] = ".ctor();MapModel Map {get};MapStyle? AppliedMapStyle {get};Void SetMapStyle(MapStyle style);Uri? StyleUri {get;set};MapStyleLoadOptions? StyleLoadOptions {get;set};LngLat Center {get;set};Double Zoom {get;set};Double MinimumZoom {get;set};Double MaximumZoom {get;set};AttributionDisplayMode AttributionDisplayMode {get;set};AttributionSnapshot? CurrentAttribution {get};Void Render(DrawingContext context);ValueTask DisposeAsync();field static readonly StyledProperty<Uri?> StyleUriProperty;field static readonly StyledProperty<MapStyleLoadOptions?> StyleLoadOptionsProperty;field static readonly StyledProperty<LngLat> CenterProperty;field static readonly StyledProperty<Double> ZoomProperty;field static readonly StyledProperty<Double> MinimumZoomProperty;field static readonly StyledProperty<Double> MaximumZoomProperty;field static readonly StyledProperty<AttributionDisplayMode> AttributionDisplayModeProperty;field static readonly DirectProperty<MapControl,AttributionSnapshot?> CurrentAttributionProperty",
     };
 
     // Pin each readable alias to its CLR type (including assembly and namespace).
@@ -85,7 +86,7 @@ public sealed class ShippingPublicApiTests
         typeof(AttributionLink), typeof(AttributionLinkKind), typeof(AttributionSourceGap), typeof(AttributionSourceGapReason),
         typeof(MapOverlay), typeof(MapMarkerIcon), typeof(MapMarkerText), typeof(MapOverlayColor),
         typeof(MapMarkerAnchor), typeof(MapOverlayLineCap), typeof(MapOverlayLineJoin), typeof(MapClickedEventArgs),
-        typeof(MapLoadState), typeof(MapLoadFailure), typeof(MapLoadFailureKind), typeof(MapLoadStateChangedEventArgs),
+        typeof(MapLoadState), typeof(MapLoadFailure), typeof(MapLoadFailureKind), typeof(MapLoadProblem), typeof(MapLoadStateChangedEventArgs),
         typeof(MapCameraChangedEventArgs), typeof(MapStyle), typeof(MapStyleLoadOptions), typeof(MapCustomAttribution),
         typeof(MapStyleSkippedSource), typeof(MapStyleSkippedLayer), typeof(MapStyleSkipReason),
         typeof(IMapResourceResolver), typeof(MapResourceKind), typeof(MapRangeSource),
@@ -99,7 +100,7 @@ public sealed class ShippingPublicApiTests
     public void ShippingAssembliesExposeOnlyApprovedTypes()
     {
         Assert.Equal(14, Shipments.Length);
-        Assert.Equal(37, Shipments.Sum(s => s.Types.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
+        Assert.Equal(38, Shipments.Sum(s => s.Types.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length));
         foreach (var (suffix, types) in Shipments)
         {
             string assemblyName = "Mosaica." + suffix;
@@ -114,7 +115,7 @@ public sealed class ShippingPublicApiTests
 #endif
     public void ShippingTypesExposeOnlyApprovedMembersAndSignatures()
     {
-        Assert.Equal(37, Members.Count);
+        Assert.Equal(38, Members.Count);
         var differences = new List<string>();
         foreach (var (suffix, types) in Shipments)
         {

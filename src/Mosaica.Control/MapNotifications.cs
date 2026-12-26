@@ -32,12 +32,59 @@ public enum MapLoadFailureKind
     Rendering = 6,
 }
 
+/// <summary>Identifies the reason a map resource could not be loaded.</summary>
+public enum MapLoadProblem
+{
+    /// <summary>No specific reason is available.</summary>
+    Unspecified = 0,
+    /// <summary>The resource could not be found.</summary>
+    NotFound,
+    /// <summary>Access to a resource was denied.</summary>
+    AccessDenied,
+    /// <summary>The resource may be temporarily unavailable.</summary>
+    Unavailable,
+    /// <summary>The resource contents are invalid.</summary>
+    InvalidContent,
+    /// <summary>A style property is missing or invalid.</summary>
+    InvalidStyle,
+    /// <summary>The style version is unsupported.</summary>
+    UnsupportedStyleVersion,
+    /// <summary>The source type is unsupported.</summary>
+    UnsupportedSourceType,
+    /// <summary>The source specifies more than one tile URL.</summary>
+    MultipleTileUrls,
+    /// <summary>The TileJSON URL uses HTTP.</summary>
+    InsecureTileJsonUrl,
+    /// <summary>A layer refers to an undefined source.</summary>
+    UndefinedSource,
+}
+
+internal static class MapLoadProblemMessages
+{
+    internal static string? Get(MapLoadProblem problem) => problem switch
+    {
+        MapLoadProblem.NotFound => "The resource could not be found. Check its location.",
+        MapLoadProblem.AccessDenied => "Access was denied. Check the API key or permissions.",
+        MapLoadProblem.Unavailable => "The resource is temporarily unavailable. Check the connection or try again later.",
+        MapLoadProblem.InvalidContent => "The resource contains invalid data. Check its format and contents.",
+        MapLoadProblem.InvalidStyle => "The map style has a missing or invalid property. Check the style JSON.",
+        MapLoadProblem.UnsupportedStyleVersion => "The map style must use version 8.",
+        MapLoadProblem.UnsupportedSourceType => "The map style must use a supported vector source type.",
+        MapLoadProblem.MultipleTileUrls => "The source must have exactly one tile URL.",
+        MapLoadProblem.InsecureTileJsonUrl => "The TileJSON URL must use https.",
+        MapLoadProblem.UndefinedSource => "A layer refers to a source that is not defined in the style.",
+        _ => null,
+    };
+}
+
 /// <summary>Describes one failure reported while loading the map.</summary>
 public sealed class MapLoadFailure
 {
-    internal MapLoadFailure(MapLoadFailureKind kind, string? sourceId = null)
+    internal MapLoadFailure(MapLoadFailureKind kind, string? sourceId = null,
+        MapLoadProblem problem = MapLoadProblem.Unspecified)
     {
         Kind = kind;
+        Problem = problem;
         SourceId = sourceId is { Length: > 0 and <= 128 }
             && sourceId.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.') ? sourceId : null;
     }
@@ -46,8 +93,10 @@ public sealed class MapLoadFailure
     public MapLoadFailureKind Kind { get; }
     /// <summary>Source identifier, or null if unavailable or unsuitable for display.</summary>
     public string? SourceId { get; }
+    /// <summary>The reason for the failure, if known.</summary>
+    public MapLoadProblem Problem { get; }
     /// <summary>A short explanation of the failure.</summary>
-    public string Reason => Kind switch
+    public string Reason => MapLoadProblemMessages.Get(Problem) ?? (Kind switch
     {
         MapLoadFailureKind.Style => "The map style could not be read or compiled.",
         MapLoadFailureKind.Source => "A map source could not be opened.",
@@ -56,7 +105,7 @@ public sealed class MapLoadFailure
         MapLoadFailureKind.Glyph => "Some map text could not be loaded.",
         MapLoadFailureKind.Sprite => "Some map icons could not be loaded.",
         _ => "The map could not be drawn.",
-    };
+    });
 }
 
 /// <summary>The new load state and its associated failures.</summary>

@@ -104,7 +104,9 @@ internal sealed class SourceTileBranch : IAsyncDisposable
                     placement,
                     acquired.Outcome.Kind,
                     acquired.Lease?.Key.ContentRevision,
-                    retryRemaining));
+                    retryRemaining,
+                    acquired.Outcome.HttpStatusCode,
+                    acquired.Outcome.Failure?.Exception ?? acquired.Outcome.Exception));
                 if (!acquired.Outcome.IsTerminal) complete = false;
                 if (!acquired.IsReady || acquired.Lease is null) continue;
                 using var pin = acquired.Lease.AcquireDrawPin();
@@ -197,7 +199,9 @@ internal sealed class SourceTileBranch : IAsyncDisposable
         TilePlacement Placement,
         TileLoadOutcomeKind Outcome,
         TileContentRevision? ContentRevision,
-        bool RetryRemaining);
+        bool RetryRemaining,
+        int? HttpStatusCode,
+        Exception? Exception);
 
     internal sealed record BranchCapture(
         IReadOnlyList<BranchReadyItem> Items,

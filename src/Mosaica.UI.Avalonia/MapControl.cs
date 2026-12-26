@@ -1326,6 +1326,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         StopPointerInteraction(refreshCoverage: false);
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
+        _appliedMapStyle = null;
         DetachHitScaling();
         CancelStyleRequest();
 

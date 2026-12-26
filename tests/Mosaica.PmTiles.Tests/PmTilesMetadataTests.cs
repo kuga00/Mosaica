@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text;
 using System.Buffers.Binary;
+using Mosaica.Core.Sources;
 
 namespace Mosaica.PmTiles.Tests;
 
@@ -87,12 +88,15 @@ public sealed class PmTilesMetadataTests
         await Assert.ThrowsAsync<PmTilesArchiveException>(async () => await Open(Archive(longString)));
 
         var archive = Archive("{\"attribution\":\"Raw\"}");
-        await Assert.ThrowsAsync<PmTilesArchiveException>(async () =>
+        var header = PmTilesHeader.Parse(archive);
+        Assert.True(header.JsonMetadataLength > header.RootDirectoryLength);
+        var compressedException = await Assert.ThrowsAsync<PmTilesArchiveException>(async () =>
             await PmTilesTileSource.OpenAsync(
                 new MemoryReader(archive),
                 "s",
-                new PmTilesTileSourceOptions(maxCompressedBytes: 5),
+                new PmTilesTileSourceOptions(maxCompressedBytes: (int)header.RootDirectoryLength),
                 CancellationToken.None));
+        Assert.Equal(ResourceLoadIssue.Unspecified, ResourceLoadExceptionInfo.GetIssue(compressedException));
 
         var properties = "{" + string.Join(',', Enumerable.Range(0, PmTilesMetadataParser.MaxProperties + 1)
             .Select(index => $"\"x{index}\":null")) + "}";

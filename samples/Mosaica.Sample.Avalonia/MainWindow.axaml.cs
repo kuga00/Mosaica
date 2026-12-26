@@ -64,7 +64,8 @@ public sealed partial class MainWindow : Window
     {
         _status.Text = args.Failures.Count == 0
             ? $"Map status: {args.State}"
-            : $"Map status: {args.State} — {string.Join(" / ", args.Failures.Select(f => $"{f.Kind}: {f.Reason}"))}";
+            : $"Map status: {args.State} — {string.Join(" / ", args.Failures.Select(f =>
+                f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"))}";
     }
 
     private void OnMapClicked(object? sender, MapClickedEventArgs args)

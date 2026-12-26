@@ -531,9 +531,9 @@ public sealed partial class PackagingTests
                     var expectedEntries = name switch
                     {
                         "Mosaica.Core" => 4,
-                        "Mosaica.Control" => 141,
-                        "Mosaica.Hosting.Skia" => 51,
-                        "Mosaica.UI.Avalonia" => 25,
+                        "Mosaica.Control" => 154,
+                        "Mosaica.Hosting.Skia" => 52,
+                        "Mosaica.UI.Avalonia" => 26,
                         _ => 0,
                     };
                     var entries = doc.Element("members")!.Elements("member").ToArray();

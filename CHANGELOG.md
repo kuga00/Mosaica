@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `MapLoadProblem` and the `Problem` properties on `MapLoadFailure` and
+  `MapStyleLoadException` identify specific load problems.
+- `MapControl.AppliedMapStyle` exposes the last applied style, including
+  skipped sources and layers after loading with `StyleUri`.
+
+### Changed
+
+- A layer that refers to an undefined source produces an `UndefinedSource`
+  load failure. A style that otherwise loads successfully reports
+  `PartiallyLoaded`.
+
 ## 0.1.0-preview.1
 
 The first public preview.

@@ -1014,7 +1014,8 @@ public sealed class MapOverlayClickTests
             var calls = 0;
             try
             {
-                var family = OperatingSystem.IsWindows() ? "Segoe UI" : "DejaVu Sans";
+                var family = OperatingSystem.IsWindows() ? "Segoe UI"
+                    : OperatingSystem.IsMacOS() ? "Helvetica" : "DejaVu Sans";
                 if (latinOnly) SkiaMarkerAdornments.FontCandidatesForTesting.Value = [family];
                 SkiaMarkerAdornments.DecodeStartedForTesting.Value = () => calls++;
                 var png = Png(20, 20, SKColors.Green);
@@ -1027,7 +1028,8 @@ public sealed class MapOverlayClickTests
                     using var a = SkiaMarkerAdornments.Open("Noto Sans JP");
                     using var b = SkiaMarkerAdornments.Open("Noto Sans CJK JP");
                     using var c = SkiaMarkerAdornments.Open("Yu Gothic");
-                    if (a is null && b is null && c is null)
+                    using var d = OperatingSystem.IsMacOS() ? SkiaMarkerAdornments.Open("Hiragino Sans") : null;
+                    if (a is null && b is null && c is null && d is null)
                     {
                         model.AddOverlay(Pin("previous"));
                         Assert.Throws<ArgumentException>(() => model.ReplaceOverlays([marker]));
@@ -1110,7 +1112,8 @@ public sealed class MapOverlayClickTests
     {
         string[] common = ["Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic"];
         string[] expected = OperatingSystem.IsWindows() ? [.. common, "Segoe UI"]
-            : OperatingSystem.IsLinux() ? [.. common, "DejaVu Sans"] : common;
+            : OperatingSystem.IsLinux() ? [.. common, "DejaVu Sans"]
+            : OperatingSystem.IsMacOS() ? [.. common, "Hiragino Sans", "Helvetica"] : common;
         Assert.Equal(expected, SkiaMarkerAdornments.DefaultFontCandidates);
     }
 

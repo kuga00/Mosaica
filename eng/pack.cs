@@ -244,7 +244,7 @@ internal static class PackageTool
 
     static string[] Expected(string id) => id switch
     {
-        "Mosaica.Core" => [Protobuf, "Grpc.Tools/2.83.0;All;"],
+        "Mosaica.Core" => [Protobuf, "Grpc.Tools/2.86.0;All;"],
         "Mosaica.Rendering.Skia" => [Skia],
         "Mosaica.UI.Avalonia" => [.. Avalonia, Skia],
         "Mosaica" => [Protobuf, Skia],

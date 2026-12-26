@@ -278,7 +278,7 @@ public sealed partial class PackagingTests
                 ["src/Mosaica.Core/Mosaica.Core.csproj"] =
                 [
                     ("Google.Protobuf", "3.35.1", "", ""),
-                    ("Grpc.Tools", "2.83.0", "All", ""),
+                    ("Grpc.Tools", "2.86.0", "All", ""),
                 ],
                 ["src/Mosaica.Rendering.Skia/Mosaica.Rendering.Skia.csproj"] =
                 [
@@ -321,7 +321,7 @@ public sealed partial class PackagingTests
 
             PackageTool.CheckDependencies("Mosaica", ["Google.Protobuf/3.35.1", "SkiaSharp/3.119.4"]);
             Assert.Throws<InvalidDataException>(() =>
-                PackageTool.CheckDependencies("Mosaica", ["Google.Protobuf/3.35.1", "Grpc.Tools/2.83.0"]));
+                PackageTool.CheckDependencies("Mosaica", ["Google.Protobuf/3.35.1", "Grpc.Tools/2.86.0"]));
         }
 
         [Fact]
@@ -340,7 +340,7 @@ public sealed partial class PackagingTests
                 var expected = new[]
                 {
                     ("Google.Protobuf", "3.35.1", "", ""),
-                    ("Grpc.Tools", "2.83.0", "All", ""),
+                    ("Grpc.Tools", "2.86.0", "All", ""),
                 };
                 void AssertMutation(string references)
                 {
@@ -351,9 +351,9 @@ public sealed partial class PackagingTests
                 }
 
                 AssertMutation(Ref("Google.Protobuf", "3.35.1")); // missing build-only reference
-                AssertMutation(Ref("Google.Protobuf", "3.35.1") + Ref("Grpc.Tools", "2.83.0", "All") + Ref("Newtonsoft.Json", "13.0.3")); // extra
-                AssertMutation(Ref("Google.Protobuf", "3.35.2") + Ref("Grpc.Tools", "2.83.0", "All")); // version drift
-                AssertMutation(Ref("Google.Protobuf", "3.35.1", "All") + Ref("Grpc.Tools", "2.83.0", "All")); // policy drift
+                AssertMutation(Ref("Google.Protobuf", "3.35.1") + Ref("Grpc.Tools", "2.86.0", "All") + Ref("Newtonsoft.Json", "13.0.3")); // extra
+                AssertMutation(Ref("Google.Protobuf", "3.35.2") + Ref("Grpc.Tools", "2.86.0", "All")); // version drift
+                AssertMutation(Ref("Google.Protobuf", "3.35.1", "All") + Ref("Grpc.Tools", "2.86.0", "All")); // policy drift
             }
             finally
             {

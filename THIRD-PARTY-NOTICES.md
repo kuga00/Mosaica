@@ -49,6 +49,7 @@ The upstream repository describes its license in two places:
 
 ## Build-time tools
 
-[Grpc.Tools 2.83.0](https://www.nuget.org/packages/Grpc.Tools/2.83.0) generates
-the C# types from `vector_tile.proto` when Mosaica is built. It is not part of
-the Mosaica packages and is not a dependency of them.
+[Grpc.Tools 2.86.0](https://www.nuget.org/packages/Grpc.Tools/2.86.0) generates
+the C# types from `vector_tile.proto` when Mosaica is built. Its package
+metadata lists [Apache-2.0](https://licenses.nuget.org/Apache-2.0). It is not
+part of the Mosaica packages and is not a dependency of them.

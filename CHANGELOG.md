@@ -15,6 +15,11 @@
   load failure. A style that otherwise loads successfully reports
   `PartiallyLoaded`.
 
+### Fixed
+
+- Mosaica can be built from source on Apple Silicon Macs without Rosetta.
+- Marker text can use the system fonts Hiragino Sans and Helvetica on macOS.
+
 ## 0.1.0-preview.1
 
 The first public preview.

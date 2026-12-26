@@ -110,6 +110,7 @@ internal static class SkiaMarkerAdornments
     internal static IReadOnlyList<string> DefaultFontCandidates =>
         (OperatingSystem.IsWindows() ? ["Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic", "Segoe UI"]
             : OperatingSystem.IsLinux() ? ["Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic", "DejaVu Sans"]
+            : OperatingSystem.IsMacOS() ? ["Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans", "Helvetica"]
             : new[] { "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic" });
 
     private static Text PrepareText(MapMarkerText text, string id)

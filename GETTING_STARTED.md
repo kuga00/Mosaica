@@ -2,7 +2,8 @@
 
 [日本語](GETTING_STARTED.ja.md)
 
-> This page describes the development version and may include APIs that are not in the released package. If you use `0.1.0-preview.1`, read [the documentation for that version](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/GETTING_STARTED.md).
+> This page may include changes newer than the published release.
+> See [the documentation at the `v0.1.0-preview.2` tag](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.2/GETTING_STARTED.md) for version `0.1.0-preview.2`.
 
 This guide goes from an empty Avalonia app to a map, then adds local files,
 shapes, clicks, load state and attribution. Everything here uses the public
@@ -252,7 +253,6 @@ model.LoadStateChanged += (_, e) =>
     var failures = string.Join(" / ", e.Failures.Select(f =>
         f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
-    // Problem is not available in 0.1.0-preview.1.
     if (e.Failures.Any(f => f.Problem == MapLoadProblem.AccessDenied))
         Title += " Open the app settings to update your credentials.";
 };
@@ -266,7 +266,6 @@ English explanation. When a layer names an undefined source, the map reports
 `PartiallyLoaded` with `Problem == MapLoadProblem.UndefinedSource` if the other
 content loads successfully. A style whose layers all refer to undefined sources
 and that has no sources or background reports `Failed` with the same reason.
-`Problem` and this reporting for undefined sources are unavailable in `0.1.0-preview.1`.
 
 Mosaica does not draw raster, raster-dem, GeoJSON, image or video sources. A
 style that has them and also has vector sources Mosaica can read loads
@@ -278,7 +277,7 @@ background, is fine.
 and why. With `StyleUri`, read these lists on the UI thread through
 `map.AppliedMapStyle?.SkippedLayers` and `map.AppliedMapStyle?.SkippedSources`.
 `AppliedMapStyle` keeps the last applied style and exposes layer and source
-names as written in the style. `AppliedMapStyle` is unavailable in `0.1.0-preview.1`.
+names as written in the style.
 
 A paint or layout property that Mosaica does not support either makes
 it skip the layer, which then appears in `SkippedLayers`, or is ignored and

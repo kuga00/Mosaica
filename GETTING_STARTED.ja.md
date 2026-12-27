@@ -2,7 +2,8 @@
 
 [English](GETTING_STARTED.md)
 
-> このページは開発中の内容で、公開済みのパッケージにない API を含むことがあります。`0.1.0-preview.1` を使う場合は、[その版の文書](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/GETTING_STARTED.ja.md)を読んでください。
+> このページには、公開済みの版より新しい内容が含まれることがあります。
+> `0.1.0-preview.2` の文書は [`v0.1.0-preview.2` タグ](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.2/GETTING_STARTED.ja.md)にあります。
 
 空の Avalonia アプリに地図を出し、手元のファイル、図形、クリック、読み込みの状態、帰属の扱いを足していきます。
 ここで使うのは、`Mosaica.Avalonia` パッケージの公開の API だけです。
@@ -220,7 +221,6 @@ model.LoadStateChanged += (_, e) =>
     var failures = string.Join(" / ", e.Failures.Select(f =>
         f.SourceId is { } id ? $"{f.Kind} ({id}): {f.Reason}" : $"{f.Kind}: {f.Reason}"));
     Title = $"{e.State} {failures}";
-    // Problem は 0.1.0-preview.1 では使えません。
     if (e.Failures.Any(f => f.Problem == MapLoadProblem.AccessDenied))
         Title += " アプリの設定画面を開いて認証情報を更新してください。";
 };
@@ -231,7 +231,6 @@ model.LoadStateChanged += (_, e) =>
 層が定義されていないソースを参照していて、ほかの内容を読み込めた場合は、`PartiallyLoaded` と
 `Problem == MapLoadProblem.UndefinedSource` が通知されます。
 すべての層が未定義のソースを参照し、ソースも背景もないスタイルは、同じ理由で `Failed` になります。
-`0.1.0-preview.1` では、`Problem` とこの未定義ソースの通知は利用できません。
 
 Mosaica は、ラスタ・raster-dem・GeoJSON・画像・動画のソースを描きません。それらと一緒に Mosaica が読めるベクトルの
 ソースもあるスタイルは、未対応のソースとそれを使う層を除いて読み込み、`PartiallyLoaded`（`Source` の失敗）を知らせます。
@@ -240,7 +239,6 @@ Mosaica は、ラスタ・raster-dem・GeoJSON・画像・動画のソースを�
 `MapStyle.SkippedSources` と `MapStyle.SkippedLayers` で分かります。`StyleUri` で読み込んだ場合は、UI スレッドで
 `map.AppliedMapStyle?.SkippedLayers` または `map.AppliedMapStyle?.SkippedSources` を読みます。
 `AppliedMapStyle` は最後に適用したスタイルを保持し、層とソースの名前をスタイルに書かれたまま返します。
-`AppliedMapStyle` は `0.1.0-preview.1` では利用できません。
 
 Mosaica が対応していない描き方の指定
 （paint・layout）は、その層ごと飛ばして `SkippedLayers` に入る場合と、指定だけ無視して既定の描き方にする場合があります。

@@ -14,10 +14,11 @@ Map shown: [OpenFreeMap](https://openfreemap.org/) liberty style.
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap
 ([copyright](https://www.openstreetmap.org/copyright)).
 
-> **Preview.** `0.1.0-preview.1` is the first public preview. The API may
+> **Preview.** `0.1.0-preview.2` is a preview release. The API may
 > change before 1.0.
 >
-> This page describes the development version and may include APIs that are not in the released package. If you use `0.1.0-preview.1`, read [the documentation for that version](https://github.com/kuga00/Mosaica/tree/v0.1.0-preview.1).
+> This page may include changes newer than the published release.
+> See [the documentation at the `v0.1.0-preview.2` tag](https://github.com/kuga00/Mosaica/tree/v0.1.0-preview.2) for version `0.1.0-preview.2`.
 
 ## What it does
 
@@ -105,9 +106,6 @@ or from a provider you choose, and each provider has its own terms.
   small map. On Linux, the control has been used by hand only under WSLg, not
   on a regular desktop. It has not been used by hand on macOS. Intel Macs have
   not been tested.
-- On macOS, `0.1.0-preview.1` cannot draw marker text unless Noto Sans JP,
-  Noto Sans CJK JP or Yu Gothic is installed. The next version can also use
-  Hiragino Sans and Helvetica, which come with macOS.
 
 ## Samples
 

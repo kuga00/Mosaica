@@ -10,7 +10,7 @@ using static System.IO.Path;
 
 internal static class DesktopCheck
 {
-    const string Version = "0.1.0-preview.1";
+    const string Version = "0.1.0-preview.2";
     const string Project = "PackageOnlyConsumer.csproj";
     const string Preseed = "https://api.nuget.org/v3/index.json";
     const string Usage = """

@@ -14,9 +14,10 @@ https://github.com/user-attachments/assets/cccb6d1e-b6c4-40a3-8f61-008ee411d941
 OpenFreeMap © OpenMapTiles Data from OpenStreetMap
 （[著作権](https://www.openstreetmap.org/copyright)）。
 
-> **プレビュー版です。** `0.1.0-preview.1` は最初の公開プレビューです。1.0 までに API が変わることがあります。
+> **プレビュー。** `0.1.0-preview.2` はプレビュー版です。1.0 までに API が変わることがあります。
 >
-> このページは開発中の内容で、公開済みのパッケージにない API を含むことがあります。`0.1.0-preview.1` を使う場合は、[その版の文書](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.1/README.ja.md)を読んでください。
+> このページには、公開済みの版より新しい内容が含まれることがあります。
+> `0.1.0-preview.2` の文書は [`v0.1.0-preview.2` タグ](https://github.com/kuga00/Mosaica/blob/v0.1.0-preview.2/README.ja.md)にあります。
 
 ## できること
 
@@ -88,8 +89,6 @@ Mosaica は地図のデータを含みません。スタイル・タイル・文
 - Windows では、地図を手で操作して確かめました。Linux（Ubuntu）と macOS（Apple Silicon）では、自動の試験と、
   ウィンドウを開いて小さな地図を描く確認が通っています。Linux で手で操作したのは WSLg だけで、ふつうのデスクトップでは
   試していません。macOS では手で操作しての確認をしていません。Intel の Mac は確かめていません。
-- macOS の `0.1.0-preview.1` では、Noto Sans JP・Noto Sans CJK JP・Yu Gothic のどれかが入っていないと、マーカーの文字を
-  描けません。次の版からは、macOS に入っている Hiragino Sans と Helvetica も使います。
 
 ## サンプル
 

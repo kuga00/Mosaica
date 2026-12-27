@@ -325,7 +325,7 @@ internal static class Program
                 : 1;
             return new ProbeResult(
                 SchemaVersion: 1,
-                PackageVersion: "0.1.0-preview.1",
+                PackageVersion: "0.1.0-preview.2",
                 RuntimeIdentifier: RuntimeInformation.RuntimeIdentifier,
                 StartedUtc: startedUtc,
                 WindowAttached: windowAttached,
@@ -645,7 +645,7 @@ internal static class Program
     {
         public static ProbeResult Failed(Exception exception) => new(
             SchemaVersion: 1,
-            PackageVersion: "0.1.0-preview.1",
+            PackageVersion: "0.1.0-preview.2",
             RuntimeIdentifier: RuntimeInformation.RuntimeIdentifier,
             StartedUtc: DateTimeOffset.UtcNow,
             WindowAttached: false,

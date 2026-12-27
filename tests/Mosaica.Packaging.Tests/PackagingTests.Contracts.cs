@@ -93,7 +93,7 @@ public sealed partial class PackagingTests
         Assert.Empty(items["InternalsVisibleTo"]!.AsArray());
         var package = Assert.Single(items["PackageReference"]!.AsArray())!;
         Assert.Equal("Mosaica.Avalonia", package["Identity"]!.GetValue<string>());
-        Assert.Equal("[0.1.0-preview.1]", package["Version"]!.GetValue<string>());
+        Assert.Equal("[0.1.0-preview.2]", package["Version"]!.GetValue<string>());
     }
 
     private static void AssertReferences(string root, string project, string[] paths)
@@ -159,10 +159,10 @@ public sealed partial class PackagingTests
         var dependency = Assert.Single(framework.Value!["dependencies"]!.AsObject());
         Assert.Equal("Mosaica.Avalonia", dependency.Key);
         Assert.Equal("Package", dependency.Value!["target"]!.GetValue<string>());
-        Assert.Equal("[0.1.0-preview.1, 0.1.0-preview.1]", dependency.Value["version"]!.GetValue<string>());
+        Assert.Equal("[0.1.0-preview.2, 0.1.0-preview.2]", dependency.Value["version"]!.GetValue<string>());
         var libraries = assets["libraries"]!.AsObject();
         Assert.All(libraries, pair => Assert.Equal("package", pair.Value!["type"]!.GetValue<string>()));
-        Assert.Equal(new[] { "Mosaica.Avalonia/0.1.0-preview.1", "Mosaica/0.1.0-preview.1" },
+        Assert.Equal(new[] { "Mosaica.Avalonia/0.1.0-preview.2", "Mosaica/0.1.0-preview.2" },
             libraries.Select(p => p.Key).Where(k => k.StartsWith("Mosaica", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal));
     }
 

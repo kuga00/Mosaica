@@ -43,7 +43,7 @@ public sealed partial class PackagingTests
         var props = File.ReadAllText(Repo("Directory.Build.props"));
         foreach (var token in new[]
         {
-            "PackageVersion>0.1.0-preview.1<", "Authors>kuga00<", "PackageLicenseExpression>MIT<",
+            "PackageVersion>0.1.0-preview.2<", "Authors>kuga00<", "PackageLicenseExpression>MIT<",
             "RepositoryUrl>https://github.com/kuga00/Mosaica<", "RepositoryType>git<",
             "PackageReadmeFile>README.md<", "IncludeSymbols>true<", "SymbolPackageFormat>snupkg<",
             "DebugType>portable<", "Deterministic>true<",
@@ -463,13 +463,13 @@ public sealed partial class PackagingTests
         {
 
             var observed = _fixture.PackageArchives
-                .Select(path => Path.GetFileNameWithoutExtension(path).Replace(".0.1.0-preview.1", string.Empty, StringComparison.Ordinal))
+                .Select(path => Path.GetFileNameWithoutExtension(path).Replace(".0.1.0-preview.2", string.Empty, StringComparison.Ordinal))
                 .Order(StringComparer.Ordinal)
                 .ToArray();
             Assert.Equal(ExpectedPackageIds.Order(StringComparer.Ordinal), observed);
             foreach (var archive in _fixture.PackageArchives)
             {
-                var packageId = Path.GetFileNameWithoutExtension(archive).Replace(".0.1.0-preview.1", string.Empty, StringComparison.Ordinal);
+                var packageId = Path.GetFileNameWithoutExtension(archive).Replace(".0.1.0-preview.2", string.Empty, StringComparison.Ordinal);
                 PublicationBoundary.AssertPackageClean(archive, packageId);
             }
         }
@@ -479,8 +479,8 @@ public sealed partial class PackagingTests
         {
             foreach (var packageId in ExpectedPackageIds)
             {
-                var archive = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1.nupkg");
-                var symbols = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1.snupkg");
+                var archive = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.2.nupkg");
+                var symbols = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.2.snupkg");
                 Assert.True(File.Exists(archive), archive);
                 Assert.True(File.Exists(symbols), symbols);
                 using (var package = ZipFile.OpenRead(archive))
@@ -516,7 +516,7 @@ public sealed partial class PackagingTests
             {
                 var members = expected.Where(row => (row.Assembly == "UI.Avalonia") == (packageId == "Mosaica.Avalonia"))
                     .Select(row => "Mosaica." + row.Assembly).Order(StringComparer.Ordinal).ToArray();
-                var packageStem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1");
+                var packageStem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.2");
                 using var archive = ZipFile.OpenRead(packageStem + ".nupkg");
                 using var symbols = ZipFile.OpenRead(packageStem + ".snupkg");
                 Assert.Equal(members.Select(name => $"lib/net10.0/{name}.dll").Order(StringComparer.Ordinal), archive.Entries
@@ -549,7 +549,7 @@ public sealed partial class PackagingTests
             {
                 var name = "Mosaica." + assembly;
                 var packageId = assembly == "UI.Avalonia" ? "Mosaica.Avalonia" : "Mosaica";
-                var stem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.1");
+                var stem = Path.Combine(_fixture.OutputDirectory, $"{packageId}.0.1.0-preview.2");
                 AssertPackagedFriends(stem + ".nupkg", stem + ".snupkg", name,
                     friends.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(friend => "Mosaica." + friend));
             }

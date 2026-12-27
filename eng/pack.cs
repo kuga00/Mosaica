@@ -12,7 +12,7 @@ using static System.IO.Path;
 
 internal static class PackageTool
 {
-    const string Release = "0.1.0-preview.1";
+    const string Release = "0.1.0-preview.2";
     const string Repository = "https://github.com/kuga00/Mosaica";
     const string Project = "PackageOnlyConsumer.csproj";
     const string HashFile = "package-assembly-hashes.tsv";
@@ -143,7 +143,7 @@ internal static class PackageTool
     {
         var head = Git("rev-parse", "--verify", "HEAD");
         Require(Regex.IsMatch(head, "^[0-9a-f]{40}$"), "Invalid Git commit.");
-        var notes = $"{Repository}/blob/{head}/CHANGELOG.md#010-preview1";
+        var notes = $"{Repository}/blob/{head}/CHANGELOG.md#{Release.Replace(".", string.Empty, StringComparison.Ordinal)}";
         var tree = Git("rev-parse", "--verify", "HEAD^{tree}");
         Git("diff", "--check");
         var clean = Git("status", "--porcelain", "--untracked-files=all").Length == 0;

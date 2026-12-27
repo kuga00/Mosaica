@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-preview.2
 
 ### Added
 
@@ -19,6 +19,8 @@
 
 - Mosaica can be built from source on Apple Silicon Macs without Rosetta.
 - Marker text can use the system fonts Hiragino Sans and Helvetica on macOS.
+- Fixed an issue where a frame request rejected while a map change was being
+  applied could leave the old frame visible until the next change.
 
 ## 0.1.0-preview.1
 

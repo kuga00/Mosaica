@@ -256,7 +256,6 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         // Keep the complete map visible wherever its transformed image still overlaps.
         if (!image.Complete && _visible is { Complete: true } visible
             && ReferenceEquals(visible.Content, image.Content)
-            && visible.Viewport.Metrics == viewport.Metrics
             && OverlapsViewport(visible, viewport))
             return;
 

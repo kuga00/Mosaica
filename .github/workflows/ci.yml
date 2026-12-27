@@ -30,3 +30,7 @@ jobs:
 
       - name: Verify SDK and run tests
         run: dotnet run eng/test.cs
+
+      - name: Build standard WPF probe
+        if: runner.os == 'Windows'
+        run: dotnet build tests/PlatformProbes/Mosaica.UI.Wpf.WindowsProbe -c Release

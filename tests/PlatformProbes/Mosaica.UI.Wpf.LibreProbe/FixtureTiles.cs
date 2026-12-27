@@ -32,10 +32,23 @@ internal sealed class FixtureTiles : HttpMessageHandler
     internal static MapStyle Style(HttpClient client) => MapStyle.Parse(Json,
         new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client });
 
+    private TaskCompletionSource? gate;
+    private int waiting;
+    internal int Waiting => Volatile.Read(ref waiting);
+    internal void Pause() => Interlocked.CompareExchange(ref gate,
+        new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), null);
+    internal void Resume() => Interlocked.Exchange(ref gate, null)?.TrySetResult();
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         if (request.RequestUri?.Host != "fixture.invalid" || !request.RequestUri.AbsolutePath.EndsWith(".pbf", StringComparison.Ordinal))
             return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (Volatile.Read(ref gate) is { } pending)
+        {
+            Console.WriteLine($"TILES waiting={Interlocked.Increment(ref waiting)} path={request.RequestUri.AbsolutePath}");
+            try { await pending.Task.WaitAsync(cancellationToken); }
+            finally { Interlocked.Decrement(ref waiting); }
+        }
         await Task.Delay(300, cancellationToken);
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Tile) };
     }

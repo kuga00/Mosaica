@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+    <AssemblyName>Mosaica.UI.Wpf.LibreProbe</AssemblyName>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <IsPackable>false</IsPackable>
+    <DefineConstants>$(DefineConstants);WINDOWS_PROBE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
+    <Compile Include="../Mosaica.UI.Wpf.LibreProbe/*.cs" Link="%(Filename)%(Extension)" />
+    <ProjectReference Include="../../../src/Mosaica.UI.Wpf/Mosaica.UI.Wpf.csproj" />
+  </ItemGroup>
+</Project>

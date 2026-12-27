@@ -24,8 +24,14 @@ internal static class Program
         }
 
         var evidence = args is ["--evidence", var folder] ? folder : null;
+#if WINDOWS_PROBE
+        if (args is ["--check", ..]) return ScreenCheck.Suite(args);
+        using var check = args is ["--case", var path, var test] ? new ScreenCheck(path, test) : null;
+        if (check != null) evidence = args[1];
+#endif
         var uri = args is ["--style", var url] ? new Uri(url) : null;
-        using var client = new HttpClient(new FixtureTiles());
+        var tiles = new FixtureTiles();
+        using var client = new HttpClient(tiles);
         var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var window = new Window
         {
@@ -62,6 +68,9 @@ internal static class Program
             if (shuttingDown) return;
             e.Cancel = true;
             if (closing) return;
+#if WINDOWS_PROBE
+            check?.OnClosing(map);
+#endif
             closing = true;
             int exitCode = 0;
             try
@@ -86,7 +95,11 @@ internal static class Program
             shuttingDown = true;
             application.Shutdown(exitCode);
         };
-        return application.Run(window);
+        int result = application.Run(window);
+#if WINDOWS_PROBE
+        if (check != null && !check.Passed) return 1;
+#endif
+        return result;
 
         async Task RunAsync()
         {
@@ -101,20 +114,36 @@ internal static class Program
                 Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
             map.Faulted += error => Console.Error.WriteLine(error);
             window.Content = map;
+#if WINDOWS_PROBE
+            check?.Attach(window, map);
+#endif
             await map.StartAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
+#if WINDOWS_PROBE
+            if (check != null)
+            {
+                await check.RunAsync(window, map, tiles, cancellation);
+                window.Close();
+                return;
+            }
+#endif
             if (evidence is not null)
-                await ReadCommandsAsync(window, map, evidence, cancellation);
+                await ReadCommandsAsync(window, map, tiles, evidence, cancellation);
         }
     }
 
-    private static async Task ReadCommandsAsync(Window window, WpfMap map, string output, CancellationToken cancellationToken)
+    private static async Task ReadCommandsAsync(Window window, WpfMap map, FixtureTiles tiles, string output, CancellationToken cancellationToken)
     {
         while (await Task.Run(Console.ReadLine).WaitAsync(cancellationToken) is { } line)
         {
             cancellationToken.ThrowIfCancellationRequested();
             switch (line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
+                case ["tiles", var action] when action is "pause" or "resume" or "status":
+                    if (action == "pause") tiles.Pause();
+                    if (action == "resume") tiles.Resume();
+                    Console.WriteLine($"TILES {action} waiting={tiles.Waiting}");
+                    break;
                 case ["pan", var longitude, var latitude]:
                     map.Camera = new MapCamera(new LngLat(double.Parse(longitude), double.Parse(latitude)), map.Camera.Zoom);
                     break;

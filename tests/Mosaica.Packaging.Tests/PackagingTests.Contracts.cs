@@ -113,6 +113,7 @@ public sealed partial class PackagingTests
             _ when project == Source("Rendering") || project == Source("Style.Http") => "Core Style",
             _ when project == Source("Rendering.Skia") => "Rendering",
             _ when project == Source("UI.Avalonia") => "Core Rendering Rendering.Skia Hosting.Skia Style Control",
+            _ when project == Source("UI.Wpf") => "Hosting.Skia",
             _ => throw new InvalidDataException($"Unapproved project: {project}"),
         };
         var expected = dependencies.Split(' ', StringSplitOptions.RemoveEmptyEntries)

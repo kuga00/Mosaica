@@ -1,10 +1,13 @@
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
+using System.Reflection;
 using System.Windows;
+using System.Windows.Media.Imaging;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
+using SkiaSharp;
 
 namespace Mosaica.UI.Wpf.LibreProbe;
 
@@ -132,6 +135,20 @@ internal static class Program
         }
     }
 
+    internal static void SavePresented(WpfMap map, string path)
+    {
+        // Inspect the actual frozen source without adding a capture API to the control.
+        var element = map.Children.OfType<MapBitmap>().Single();
+        var field = typeof(MapBitmap).GetField("_bitmap", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field?.GetValue(element) is not BitmapSource source)
+            throw new InvalidOperationException("No presented map bitmap");
+        using var bitmap = new SKBitmap(source.PixelWidth, source.PixelHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
+        source.CopyPixels(Int32Rect.Empty, bitmap.GetPixels(), bitmap.ByteCount, bitmap.RowBytes);
+        using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+        using var file = File.Create(path);
+        png.SaveTo(file);
+    }
+
     private static async Task ReadCommandsAsync(Window window, WpfMap map, FixtureTiles tiles, string output, CancellationToken cancellationToken)
     {
         while (await Task.Run(Console.ReadLine).WaitAsync(cancellationToken) is { } line)
@@ -156,6 +173,7 @@ internal static class Program
                     Console.WriteLine($"ANCHOR {label} x={point.X:R} y={point.Y:R}");
                     break;
                 case ["save", var name]:
+                    SavePresented(map, Path.Combine(output, name + "-presented.png"));
                     var image = await map.RenderHeadlessAsync();
                     await File.WriteAllBytesAsync(Path.Combine(output, name + "-headless.png"), image);
                     Console.WriteLine($"SAVED {name}");

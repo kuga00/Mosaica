@@ -352,6 +352,31 @@ internal sealed class ScreenCheck : IDisposable
             using var reference = new Bitmap(path);
             var expected = Pixels(reference);
             int rows = area.Height - (int)Math.Ceiling(32 * scale);
+            if (map.Camera.Zoom % 1 != 0 && test is "wheel" or "paused-wheel" or "outside")
+            {
+                var presentedPath = PathFor(name + "-presented.png");
+                Program.SavePresented(map, presentedPath);
+                using var presented = new Bitmap(presentedPath);
+                if (presented.Size != reference.Size || presented.Size != area.Size)
+                    throw new InvalidOperationException("Presented image size mismatch");
+                var pixels = Pixels(presented);
+                if (!Near(Marker(pixels), Marker(expected)))
+                    throw new InvalidOperationException("Presented marker drift");
+                int differences = 0;
+                for (int i = 0; i < rows * area.Width; i++)
+                {
+                    if (pixels[i] == expected[i]) continue;
+                    // Allow one pixel of filtering at an edge shared by both images.
+                    // A seam in a flat area or a missing shape has an edge on only one side.
+                    if (!AtEdge(expected, i, area.Width, rows) || !AtEdge(pixels, i, area.Width, rows))
+                        throw new InvalidOperationException($"Difference outside edges at {i % area.Width},{i / area.Width}");
+                    if (!WithinEdgeColors(expected, pixels[i], i, area.Width, rows))
+                        throw new InvalidOperationException($"Unexpected edge color at {i % area.Width},{i / area.Width}");
+                    differences++;
+                }
+                Note($"{name} headlessEdgeDifferences={differences}");
+                expected = pixels;
+            }
             await Until(() =>
             {
                 Measure(map);
@@ -370,6 +395,37 @@ internal sealed class ScreenCheck : IDisposable
             Note($"PASS {name}");
             return Marker(expected);
         }
+    }
+
+    private static bool AtEdge(int[] pixels, int index, int width, int rows)
+    {
+        int x = index % width, y = index / width;
+        for (int j = Math.Max(0, y - 1); j <= Math.Min(rows - 1, y + 1); j++)
+            for (int i = Math.Max(0, x - 1); i <= Math.Min(width - 1, x + 1); i++)
+                if (pixels[j * width + i] != pixels[index]) return true;
+        return false;
+    }
+
+    private static bool WithinEdgeColors(int[] reference, int presented, int index, int width, int rows)
+    {
+        // Zoom-in filtering exceeded the local range by at most 4 per channel.
+        // Allow twice that for rounding variation while rejecting unrelated colors.
+        const int tolerance = 8;
+        int x = index % width, y = index / width;
+        for (int shift = 0; shift <= 16; shift += 8)
+        {
+            int min = 255, max = 0;
+            for (int j = Math.Max(0, y - 1); j <= Math.Min(rows - 1, y + 1); j++)
+                for (int i = Math.Max(0, x - 1); i <= Math.Min(width - 1, x + 1); i++)
+                {
+                    int channel = (reference[j * width + i] >> shift) & 0xff;
+                    min = Math.Min(min, channel);
+                    max = Math.Max(max, channel);
+                }
+            int value = (presented >> shift) & 0xff;
+            if (value < min - tolerance || value > max + tolerance) return false;
+        }
+        return true;
     }
 
     private Bitmap Capture()

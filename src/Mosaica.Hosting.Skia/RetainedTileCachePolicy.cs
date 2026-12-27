@@ -1,4 +1,4 @@
-namespace Mosaica.UI.Avalonia;
+namespace Mosaica.Hosting.Skia;
 
 // S5 allows headroom above S4's measured 292 MB image-cache peak (150% DPI, 1280x800).
 // These bound distinct resources, not process memory.

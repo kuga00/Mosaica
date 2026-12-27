@@ -17,7 +17,7 @@ public sealed class PublicApiAllowlistTests
             .ToArray();
 
         Assert.Equal(
-            new[] { "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests" },
+            new[] { "Mosaica.Hosting.Skia.Tests", "Mosaica.UI.Avalonia", "Mosaica.UI.Avalonia.Tests", "Mosaica.UI.Wpf" },
             friends);
     }
 

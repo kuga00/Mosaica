@@ -1,0 +1,149 @@
+using System.Globalization;
+using System.IO;
+using System.Net.Http;
+using System.Windows;
+using Mosaica.Control;
+using Mosaica.Core;
+using Mosaica.Hosting.Skia;
+
+namespace Mosaica.UI.Wpf.LibreProbe;
+
+internal static class Program
+{
+    private const int Width = 480;
+    private const int Height = 360;
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        if (args is ["--foundation", var foundation])
+        {
+            Foundation.Run(foundation);
+            return 0;
+        }
+
+        var evidence = args is ["--evidence", var folder] ? folder : null;
+        var uri = args is ["--style", var url] ? new Uri(url) : null;
+        using var client = new HttpClient(new FixtureTiles());
+        var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var window = new Window
+        {
+            Title = "Mosaica WPF map",
+            Width = Width,
+            Height = Height,
+            Left = 40,
+            Top = 40,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            WindowStyle = evidence is null ? WindowStyle.SingleBorderWindow : WindowStyle.None,
+            ResizeMode = evidence is null ? ResizeMode.CanResize : ResizeMode.NoResize,
+        };
+
+        WpfMap? map = null;
+        using var shutdown = new CancellationTokenSource();
+        var cancellation = shutdown.Token;
+        Task workflow = Task.CompletedTask;
+        bool closing = false;
+        bool shuttingDown = false;
+        window.Loaded += async (_, _) =>
+        {
+            workflow = RunAsync();
+            try
+            {
+                await workflow;
+            }
+            catch
+            {
+                if (!closing) window.Close();
+            }
+        };
+        window.Closing += async (_, e) =>
+        {
+            if (shuttingDown) return;
+            e.Cancel = true;
+            if (closing) return;
+            closing = true;
+            int exitCode = 0;
+            try
+            {
+                try
+                {
+                    shutdown.Cancel();
+                    await workflow;
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+                finally
+                {
+                    if (map is not null) await map.DisposeAsync();
+                }
+                Console.WriteLine("CLOSED");
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                exitCode = 1;
+            }
+            shuttingDown = true;
+            application.Shutdown(exitCode);
+        };
+        return application.Run(window);
+
+        async Task RunAsync()
+        {
+            var style = uri is null ? FixtureTiles.Style(client)
+                : await MapStyle.LoadAsync(uri, cancellationToken: cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var camera = uri is null ? new MapCamera(new LngLat(22.5, -21.943045533438177), 3)
+                : new MapCamera(new LngLat(139.767, 35.681), 12);
+            map = await WpfMap.CreateAsync(style, camera, Width, Height, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            map.FramePresented += (view, revision, sequence, width, height, complete) =>
+                Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
+            map.Faulted += error => Console.Error.WriteLine(error);
+            window.Content = map;
+            await map.StartAsync(cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (evidence is not null)
+                await ReadCommandsAsync(window, map, evidence, cancellation);
+        }
+    }
+
+    private static async Task ReadCommandsAsync(Window window, WpfMap map, string output, CancellationToken cancellationToken)
+    {
+        while (await Task.Run(Console.ReadLine).WaitAsync(cancellationToken) is { } line)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            switch (line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                case ["pan", var longitude, var latitude]:
+                    map.Camera = new MapCamera(new LngLat(double.Parse(longitude), double.Parse(latitude)), map.Camera.Zoom);
+                    break;
+                case ["size", var width, var height]:
+                    window.Width = double.Parse(width);
+                    window.Height = double.Parse(height);
+                    break;
+                case ["anchor", var label, var x, var y]:
+                    var point = map.WorldAt(new Point(double.Parse(x), double.Parse(y)));
+                    Console.WriteLine($"ANCHOR {label} x={point.X:R} y={point.Y:R}");
+                    break;
+                case ["save", var name]:
+                    var image = await map.RenderHeadlessAsync();
+                    await File.WriteAllBytesAsync(Path.Combine(output, name + "-headless.png"), image);
+                    Console.WriteLine($"SAVED {name}");
+                    break;
+                case ["close-rendering"]:
+                    window.Width = 1600;
+                    window.Height = 1000;
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (!map.IsDrawing && DateTime.UtcNow < deadline)
+                        await Task.Delay(1);
+                    Console.WriteLine($"CLOSING drawing={map.IsDrawing}");
+                    window.Close();
+                    return;
+                case ["close"]:
+                    window.Close();
+                    return;
+            }
+        }
+    }
+}

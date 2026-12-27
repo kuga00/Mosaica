@@ -59,6 +59,7 @@
     <InternalsVisibleTo Include="Mosaica.Style.Http" />
     <InternalsVisibleTo Include="Mosaica.Style.Http.Tests" />
     <InternalsVisibleTo Include="Mosaica.UI.Avalonia" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf" />
   </ItemGroup>
 
 </Project>

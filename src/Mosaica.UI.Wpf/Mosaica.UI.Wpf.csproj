@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mosaica.Hosting.Skia\Mosaica.Hosting.Skia.csproj" />
+    <InternalsVisibleTo Include="Mosaica.UI.Wpf.LibreProbe" />
+  </ItemGroup>
+</Project>

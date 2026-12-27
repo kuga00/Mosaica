@@ -352,48 +352,87 @@ internal sealed class ScreenCheck : IDisposable
             using var reference = new Bitmap(path);
             var expected = Pixels(reference);
             int rows = area.Height - (int)Math.Ceiling(32 * scale);
-            if (map.Camera.Zoom % 1 != 0 && test is "wheel" or "paused-wheel" or "outside")
+            var presentedPath = PathFor(name + "-presented.png");
+            Program.SavePresented(map, presentedPath);
+            using var presented = new Bitmap(presentedPath);
+            var pixels = Pixels(presented);
+            LogDifference("presented-headless", pixels, presented.Size, expected, reference.Size);
+            int[]? lastScreen = null;
+            try
             {
-                var presentedPath = PathFor(name + "-presented.png");
-                Program.SavePresented(map, presentedPath);
-                using var presented = new Bitmap(presentedPath);
-                if (presented.Size != reference.Size || presented.Size != area.Size)
-                    throw new InvalidOperationException("Presented image size mismatch");
-                var pixels = Pixels(presented);
-                if (!Near(Marker(pixels), Marker(expected)))
-                    throw new InvalidOperationException("Presented marker drift");
-                int differences = 0;
-                for (int i = 0; i < rows * area.Width; i++)
+                if (map.Camera.Zoom % 1 != 0 && test is "wheel" or "paused-wheel" or "outside")
                 {
-                    if (pixels[i] == expected[i]) continue;
-                    // Allow one pixel of filtering at an edge shared by both images.
-                    // A seam in a flat area or a missing shape has an edge on only one side.
-                    if (!AtEdge(expected, i, area.Width, rows) || !AtEdge(pixels, i, area.Width, rows))
-                        throw new InvalidOperationException($"Difference outside edges at {i % area.Width},{i / area.Width}");
-                    if (!WithinEdgeColors(expected, pixels[i], i, area.Width, rows))
-                        throw new InvalidOperationException($"Unexpected edge color at {i % area.Width},{i / area.Width}");
-                    differences++;
+                    if (presented.Size != reference.Size || presented.Size != area.Size)
+                        throw new InvalidOperationException("Presented image size mismatch");
+                    if (!Near(Marker(pixels), Marker(expected)))
+                        throw new InvalidOperationException("Presented marker drift");
+                    int differences = 0;
+                    for (int i = 0; i < rows * area.Width; i++)
+                    {
+                        if (pixels[i] == expected[i]) continue;
+                        // Allow one pixel of filtering at an edge shared by both images.
+                        // A seam in a flat area or a missing shape has an edge on only one side.
+                        if (!AtEdge(expected, i, area.Width, rows) || !AtEdge(pixels, i, area.Width, rows))
+                            throw new InvalidOperationException($"Difference outside edges at {i % area.Width},{i / area.Width}");
+                        if (!WithinEdgeColors(expected, pixels[i], i, area.Width, rows))
+                            throw new InvalidOperationException($"Unexpected edge color at {i % area.Width},{i / area.Width}");
+                        differences++;
+                    }
+                    Note($"{name} headlessEdgeDifferences={differences}");
+                    expected = pixels;
                 }
-                Note($"{name} headlessEdgeDifferences={differences}");
-                expected = pixels;
+                await Until(() =>
+                {
+                    Measure(map);
+                    using var screen = Capture();
+                    screen.Save(PathFor(name + "-screen.png"), ImageFormat.Png);
+                    Note($"{name} screen={screen.Size} headless={reference.Size} comparedRows={rows}");
+                    if (screen.Size != reference.Size || rows <= 0)
+                        throw new InvalidOperationException("Image size mismatch");
+                    lastScreen = Pixels(screen);
+                    int count = 0;
+                    for (int i = 0; i < rows * area.Width; i++)
+                        if (lastScreen[i] != expected[i]) count++;
+                    Note($"{name} differingPixels={count}");
+                    return count == 0;
+                }, name + " map pixels differ");
             }
-            await Until(() =>
+            finally
             {
-                Measure(map);
-                using var screen = Capture();
-                screen.Save(PathFor(name + "-screen.png"), ImageFormat.Png);
-                Note($"{name} screen={screen.Size} headless={reference.Size} comparedRows={rows}");
-                if (screen.Size != reference.Size || rows <= 0)
-                    throw new InvalidOperationException("Image size mismatch");
-                var actual = Pixels(screen);
-                int count = 0;
-                for (int i = 0; i < rows * area.Width; i++)
-                    if (actual[i] != expected[i]) count++;
-                Note($"{name} differingPixels={count}");
-                return count == 0;
-            }, name + " map pixels differ");
+                // A marker or edge check can fail before the first screen comparison.
+                if (lastScreen is null)
+                {
+                    using var screen = Capture();
+                    screen.Save(PathFor(name + "-screen.png"), ImageFormat.Png);
+                    lastScreen = Pixels(screen);
+                }
+                LogDifference("screen-presented", lastScreen, area.Size, pixels, presented.Size);
+            }
             Note($"PASS {name}");
             return Marker(expected);
+
+            void LogDifference(string pair, int[] left, System.Drawing.Size leftSize, int[] right, System.Drawing.Size rightSize)
+            {
+                if (leftSize != rightSize || leftSize != area.Size || rows <= 0)
+                {
+                    Note($"{name} {pair} cannot compare sizes={leftSize}/{rightSize} comparedRows={rows}");
+                    return;
+                }
+
+                int count = 0, maxDelta = 0;
+                var samples = new List<string>();
+                for (int i = 0; i < rows * leftSize.Width; i++)
+                {
+                    int a = left[i], b = right[i];
+                    if (a == b) continue;
+                    count++;
+                    for (int shift = 0; shift <= 16; shift += 8)
+                        maxDelta = Math.Max(maxDelta, Math.Abs(((a >> shift) & 255) - ((b >> shift) & 255)));
+                    if (count <= 5)
+                        samples.Add($"({i % leftSize.Width},{i / leftSize.Width}) #{a:X6}/#{b:X6}");
+                }
+                Note($"{name} {pair} differingPixels={count} maxChannelDelta={maxDelta} RGB={string.Join(" ", samples)}");
+            }
         }
     }
 

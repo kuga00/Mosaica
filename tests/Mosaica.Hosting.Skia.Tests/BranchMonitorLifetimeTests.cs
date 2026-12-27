@@ -28,27 +28,35 @@ public sealed class BranchMonitorLifetimeTests
             session.BeforeBranchMonitorAdmissionForTesting = generation =>
             {
                 if (Interlocked.Increment(ref once) != 1) return;
-                oldGeneration = generation;
+                Volatile.Write(ref oldGeneration, generation);
                 entered.Set();
                 if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("old monitor barrier");
             };
             var delivered = new System.Collections.Concurrent.ConcurrentQueue<long>();
-            session.FrameInvalidated += (_, args) => delivered.Enqueue(args.Generation);
+            var currentDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            session.FrameInvalidated += (_, args) =>
+            {
+                delivered.Enqueue(args.Generation);
+                var old = Volatile.Read(ref oldGeneration);
+                if (old >= 0 && args.Generation != old) currentDelivered.TrySetResult();
+            };
             session.Start();
             var oldTasks = session.BranchMonitoringCompletionForTesting;
             fixture.Release.TrySetResult();
             Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
-            var before = delivered.Count(generation => generation == oldGeneration);
             var currentTracked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             session.AfterBranchMonitorTrackingForTesting = generation =>
             {
-                if (generation != oldGeneration) currentTracked.TrySetResult();
+                if (generation != Volatile.Read(ref oldGeneration)) currentTracked.TrySetResult();
             };
             if (stopStart) { session.Stop(); session.Start(); }
             else session.SetViewport(Fixture.Viewport(4));
             await fixture.Ready();
             await session.BranchMonitoringCompletionForTesting.WaitAsync(TimeSpan.FromSeconds(10));
             await currentTracked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // Delivery is serial, so the new notification follows any already admitted old notification.
+            await currentDelivered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var before = delivered.Count(generation => generation == oldGeneration);
             Assert.False(oldTasks.IsCompleted);
             Assert.Equal(1, session.LiveBranchMonitorCountForTesting);
             dispose = session.DisposeAsync().AsTask();

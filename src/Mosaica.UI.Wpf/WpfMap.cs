@@ -52,6 +52,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         get => _model.Camera;
         set => _model.SetCamera(value);
     }
+    internal bool IsPanning => _input.IsPanning;
     internal bool IsDrawing => _adapter.IsDrawing;
     internal string Attribution => _attribution.Text;
 
@@ -151,7 +152,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         base.OnMouseLeftButtonUp(e);
         if (!_input.IsPanning) return;
-        _input.EndPan();
+        EndPan();
         ReleaseMouseCapture();
         e.Handled = true;
     }
@@ -159,7 +160,13 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        if (_input.IsPanning) EndPan();
+    }
+
+    private void EndPan()
+    {
         _input.EndPan();
+        if (!_closing) _adapter.EndPan();
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

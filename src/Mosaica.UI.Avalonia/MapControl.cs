@@ -1863,7 +1863,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         var coercedCenter = CoerceCenter(center);
         var coercedZoom = CoerceZoom(zoom);
-        var oldCamera = _controller.Viewport.Camera;
+        var oldCamera = _presentationMode == MapPresentationMode.Unclaimed
+            ? CreateCamera(Center, Zoom)
+            : _controller.Viewport.Camera;
         var newCamera = CreateCamera(coercedCenter, coercedZoom);
         if (oldCamera == newCamera)
         {

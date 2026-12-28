@@ -23,6 +23,119 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     [Trait("Category", "E2E")]
     [Theory]
+    [InlineData(MapLoadState.Loading, false)]
+    [InlineData(MapLoadState.Loading, true)]
+    [InlineData(MapLoadState.Failed, false)]
+    [InlineData(MapLoadState.Failed, true)]
+    [InlineData(MapLoadState.Loaded, false)]
+    [InlineData(MapLoadState.Loaded, true)]
+    public Task UnclaimedInputUsesPublicCameraDuringLoadAndAfterFailure(MapLoadState stateAtMapRead, bool wheel) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var fail = stateAtMapRead == MapLoadState.Failed;
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler((_, _) =>
+                fail ? new HttpResponseMessage(HttpStatusCode.NotFound) : Text(Background)));
+            var center = new LngLat(139.767, 35.681);
+            var map = new MapControl
+            {
+                Center = center, Zoom = 14, StyleLoadOptions = new() { HttpClient = client },
+                BeforeStyleEntryPublicationForTesting = _ => gate.Task, StyleUri = StyleAddress,
+            };
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                if (fail) gate.SetResult();
+                await Pump(window, () => map.LoadState == (fail ? MapLoadState.Failed : MapLoadState.Loading));
+                Assert.Equal(MapPresentationMode.Unclaimed, map.PresentationModeForTesting);
+                var pointer = new Point(120, 90);
+                if (wheel)
+                {
+                    WorldXY Anchor() => new ScreenProjector(new ViewportSnapshot(
+                        new CameraState(WebMercator.Project(map.Center), map.Zoom, 0, Insets.Zero),
+                        new ViewportMetrics(new SizeD(400, 300), window.RenderScaling)))
+                        .Unproject(new ScreenPoint(pointer.X, pointer.Y));
+                    var before = Anchor();
+                    window.MouseWheel(pointer, new Vector(0, 1));
+                    Assert.Equal(14.25, map.Zoom);
+                    var after = Anchor();
+                    Assert.Equal(before.X, after.X, 6);
+                    Assert.Equal(before.Y, after.Y, 6);
+                }
+                else
+                {
+                    window.MouseDown(pointer, MouseButton.Left);
+                    window.MouseMove(new Point(130, 90));
+                    window.MouseUp(new Point(130, 90), MouseButton.Left);
+                    AssertDraggedCamera(map, center);
+                }
+
+                var moved = new MapCamera(map.Center, map.Zoom);
+                if (stateAtMapRead == MapLoadState.Loaded)
+                {
+                    // Do not read Map until the style itself has created the model.
+                    gate.SetResult();
+                    await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                    Assert.Equal(moved, new MapCamera(map.Center, map.Zoom));
+                }
+                Assert.Equal(stateAtMapRead, map.LoadState);
+                Assert.Equal(moved, map.Map.Camera);
+            }
+            finally { gate.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task UnclaimedInputNextDragDeltaStartsAtExternallyChangedCenter() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Center = new LngLat(139.767, 35.681), Zoom = 14 };
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                window.MouseDown(new Point(120, 90), MouseButton.Left);
+                window.MouseMove(new Point(130, 90));
+                var replacement = new LngLat(135, 34);
+                map.Center = replacement;
+                window.MouseMove(new Point(140, 90));
+                window.MouseUp(new Point(140, 90), MouseButton.Left);
+                AssertDraggedCamera(map, replacement);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    private static void AssertDraggedCamera(MapControl map, LngLat start)
+    {
+        Assert.Equal(14, map.Zoom);
+        var before = WebMercator.Project(start);
+        var after = WebMercator.Project(map.Center);
+        Assert.Equal(before.X - 10 / RenderMath.ComputeWorldPixelsPerMeter(14), after.X, 6);
+        Assert.Equal(before.Y, after.Y, 6);
+    }
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task UnclaimedInputCanZoomBackToTheUnchangedControllerCamera() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 0.25 };
+            var window = TestWindow(map);
+            try
+            {
+                window.Show();
+                Assert.Equal(0, map.Viewport.Camera.Zoom);
+                Assert.Equal(0.25, map.Zoom);
+                window.MouseWheel(new Point(200, 150), new Vector(0, -1));
+                Assert.Equal(0, map.Zoom);
+                Assert.Equal(new MapCamera(new LngLat(0, 0), 0), map.Map.Camera);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
     [InlineData(1, MapLoadFailureKind.Style, MapLoadProblem.InvalidContent, null)]
     [InlineData(2, MapLoadFailureKind.Style, MapLoadProblem.UnsupportedStyleVersion, null)]
     [InlineData(3, MapLoadFailureKind.Style, MapLoadProblem.InvalidStyle, null)]

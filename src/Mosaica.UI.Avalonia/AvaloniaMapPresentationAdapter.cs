@@ -4467,6 +4467,10 @@ public sealed partial class MapControl
 
     private ViewportSnapshot GetInputViewport()
     {
+        // Before a map is claimed, property changes do not update the controller.
+        if (_presentationMode == MapPresentationMode.Unclaimed)
+            return new ViewportSnapshot(CreateCamera(Center, Zoom),
+                new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
         if (_presentationMode != MapPresentationMode.AdapterLive) return _controller.Viewport;
         return new ViewportSnapshot(
             CreateCamera((_isPanning ? _panInputCenter : null)

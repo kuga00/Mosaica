@@ -196,11 +196,30 @@ internal sealed class ScreenCheck : IDisposable
                 }
                 else if (test == "paused-wheel")
                 {
-                    // Zoom back from 3.25 off-center to cross the edge of the initial z3 tile.
-                    map.Camera = new MapCamera(before.Center, 3.25);
+                    var target = new Point(32 * scale, 120 * scale);
+                    await Task.Run(() => Move((int)Math.Round(target.X), (int)Math.Round(target.Y)), token);
+                    CheckCursor();
+                    var cursor = CursorPosition();
+                    var anchor = map.PointFromScreen(new Point(cursor.X, cursor.Y));
+
+                    // Offset the start so the anchored zoom-out crosses the tile edge
+                    // and ends on whole device pixels for the exact headless comparison.
+                    const double startZoom = 3.25;
+                    double Correction(double distance)
+                    {
+                        double shift = distance * (1 - Math.Pow(2, before.Zoom - startZoom)) * scale;
+                        return (Math.Round(shift) - shift) / scale;
+                    }
+                    double dx = Correction(map.ActualWidth / 2 - anchor.X);
+                    double dy = Correction(map.ActualHeight / 2 - anchor.Y);
+                    double radiansPerPixel = 2 * Math.PI / (512 * Math.Pow(2, before.Zoom));
+                    double mercatorY = Math.Asinh(Math.Tan(before.Center.Latitude * Math.PI / 180));
+                    var start = new LngLat(before.Center.Longitude + dx * radiansPerPixel * 180 / Math.PI,
+                        Math.Atan(Math.Sinh(mercatorY - dy * radiansPerPixel)) * 180 / Math.PI);
+                    map.Camera = new MapCamera(start, startZoom);
                     var marker = await Compare("before-wheel");
                     tiles.Pause();
-                    await Wheel(new Point(32 * scale, 120 * scale), -120, "wheel-final", marker);
+                    await Wheel(target, -120, "wheel-final", marker);
                 }
                 else if (test is "drag" or "paused-drag" or "outside")
                 {

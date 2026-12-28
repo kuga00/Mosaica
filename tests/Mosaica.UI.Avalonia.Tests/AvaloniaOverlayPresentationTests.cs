@@ -17,7 +17,7 @@ using SkiaSharp;
 namespace Mosaica.UI.Avalonia.Tests;
 
 [Collection("AvaloniaHeadless")]
-public sealed class AvaloniaOverlayPresentationTests
+public sealed partial class AvaloniaOverlayPresentationTests
 {
     private static readonly MapOverlayColor Red = new(255, 0, 0, 255);
 

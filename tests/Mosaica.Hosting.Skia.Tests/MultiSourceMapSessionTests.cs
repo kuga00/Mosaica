@@ -13,7 +13,7 @@ using System.Runtime.ExceptionServices;
 namespace Mosaica.Hosting.Skia.Tests;
 
 [Collection("MultiSourceMapSessionSerial")]
-public sealed class MultiSourceMapSessionTests
+public sealed partial class MultiSourceMapSessionTests
 {
     [Trait("Category", "E2E")]
     [Fact]
@@ -4922,10 +4922,20 @@ public sealed class MultiSourceMapSessionTests
             new(new CompositeSourceIdentity(Guid.NewGuid(), "b"), b),
         ]);
         session.Start();
-        await Task.WhenAll(a.Started.Task, b.Started.Task).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Null(session.TryAcquireFrame());
-        a.Release.TrySetResult(true);
-        b.Release.TrySetResult(true);
+        try
+        {
+            await Task.WhenAll(a.Started.Task, b.Started.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() =>
+            {
+                using var frame = session.TryAcquireFrame();
+                Assert.Null(frame);
+            }).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            a.Release.TrySetResult(true);
+            b.Release.TrySetResult(true);
+        }
     }
 
     [Trait("Category", "E2E")]

@@ -13,7 +13,7 @@ using Mosaica.UI.Avalonia;
 namespace Mosaica.UI.Avalonia.Tests;
 
 [Collection("AvaloniaHeadless")]
-public sealed class D1AttributionPresentationTests
+public sealed partial class D1AttributionPresentationTests
 {
     [Trait("Category", "E2E")]
     [Fact]

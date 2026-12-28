@@ -129,17 +129,31 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         base.OnMouseLeftButtonDown(e);
         if (_closing || !CaptureMouse()) return;
+        var point = ToScreen(e.GetPosition(this));
+        if (e.ClickCount == 2) _input.BeginDoubleClick(point);
+        else BeginPan(point);
+        e.Handled = true;
+    }
+
+    private void BeginPan(ScreenPoint origin)
+    {
         _input.ResetWheel();
         _input.ActivatePan();
-        _previous = ToScreen(e.GetPosition(this));
-        e.Handled = true;
+        _previous = origin;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!_input.IsPanning || _closing) return;
+        if (_closing || (!_input.IsPanning && _input.DoubleClickOrigin is null)) return;
         var point = ToScreen(e.GetPosition(this));
+        if (_input.DoubleClickOrigin is { } origin)
+        {
+            e.Handled = true;
+            if (_input.IsWithinDoubleClickDragTolerance(point)) return;
+            _input.CancelDoubleClick();
+            BeginPan(origin);
+        }
         var snapshot = _model.Snapshot;
         var center = MapInputInteraction.DragCenter(MapInputInteraction.SnapshotViewport(snapshot),
             _previous, point, subtractBeforeAdding: true);
@@ -151,6 +165,20 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
+        if (_input.DoubleClickOrigin is not null)
+        {
+            var anchor = ToScreen(e.GetPosition(this));
+            bool zoom = !_closing && IsMouseCaptured && _input.IsWithinDoubleClickDragTolerance(anchor);
+            bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            CancelDoubleClick();
+            if (zoom && !_closing)
+            {
+                _input.ResetWheel();
+                _adapter.SubmitWheel(WheelStepRequest.ForDoubleClick(shift, anchor));
+            }
+            e.Handled = true;
+            return;
+        }
         if (!_input.IsPanning) return;
         EndPan();
         ReleaseMouseCapture();
@@ -160,7 +188,15 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        _input.CancelDoubleClick();
         if (_input.IsPanning) EndPan();
+    }
+
+    private void CancelDoubleClick()
+    {
+        if (_input.DoubleClickOrigin is null) return;
+        _input.CancelDoubleClick();
+        if (IsMouseCaptured) ReleaseMouseCapture();
     }
 
     private void EndPan()
@@ -173,6 +209,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         base.OnMouseWheel(e);
         if (_closing || _input.IsPanning) return;
+        CancelDoubleClick();
         e.Handled = _input.HandleWheel(e.Delta / 120.0, ToScreen(e.GetPosition(this)),
             _adapter.WheelStepInput.ReadVersion, _adapter.SubmitWheel);
     }
@@ -182,6 +219,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _closing = true;
+        _input.CancelDoubleClick();
         if (IsMouseCaptured) ReleaseMouseCapture();
         try { await _model.DisposeAsync(); }
         finally { await _content.DisposeAsync(); }

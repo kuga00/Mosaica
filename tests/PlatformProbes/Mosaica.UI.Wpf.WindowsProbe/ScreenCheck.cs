@@ -27,6 +27,7 @@ internal sealed class ScreenCheck : IDisposable
     private bool done;
     private long? closeDeadline;
     private bool pressed;
+    private bool shiftDown;
     private bool aborted;
     private readonly object button = new();
     internal bool Passed => done && !faulted;
@@ -38,7 +39,9 @@ internal sealed class ScreenCheck : IDisposable
         {
             [_, _, "--initial-only"] => ["initial"],
             [_, _, "--no-input"] => passive,
-            [_, _] => [.. passive, "drag", "wheel", "outside", "paused-drag", "paused-wheel"],
+            [_, _] => [.. passive, "drag", "wheel", "outside", "paused-drag", "paused-wheel",
+                "double-in", "double-shift", "double-max", "double-min", "double-limit", "double-drag",
+                "double-wheel", "double-lost", "double-close"],
             _ => throw new ArgumentException("--check <dir> [--initial-only|--no-input]")
         };
         var root = Directory.CreateDirectory(args[1]).FullName;
@@ -84,6 +87,7 @@ internal sealed class ScreenCheck : IDisposable
                 {
                     aborted = true;
                     Release();
+                    if (shiftDown) SetShift(false);
                 }
                 Note("FAIL timeout");
             }
@@ -198,7 +202,9 @@ internal sealed class ScreenCheck : IDisposable
             {
                 await Task.Run(() => Settle(token), token);
                 Measure(map);
-                if (test == "wheel")
+                if (test.StartsWith("double-", StringComparison.Ordinal))
+                    await DoubleClick();
+                else if (test == "wheel")
                 {
                     await Wheel(initial, 120, "zoom-in");
                     await Wheel(initial, -120, "zoom-out");
@@ -279,6 +285,78 @@ internal sealed class ScreenCheck : IDisposable
                 catch (Exception failure) { Note($"Last capture failed: {failure.Message}"); }
             }
             throw;
+        }
+
+        async Task DoubleClick()
+        {
+            bool shift = test is "double-shift" or "double-min";
+            if (test is "double-max" or "double-min")
+                map.Camera = new MapCamera(map.Camera.Center, shift ? 0.5 : 29.5);
+            await Until(() => complete == map.Camera, "Starting zoom not ready");
+            var start = map.Camera;
+            const int x = 130, y = 110;
+            int dx = test switch
+            {
+                "double-limit" => (int)Math.Floor(3 * scale),
+                "double-drag" => (int)Math.Floor(3 * scale) + 1,
+                _ => 0
+            };
+            await Task.Run(() => Move(x, y), token);
+            await Task.Delay(100, token);
+            CheckCursor();
+            var anchor = map.PointFromScreen(new Point(sent.X + dx, sent.Y));
+            var world = map.WorldAt(test == "double-drag" ? map.PointFromScreen(new Point(sent.X, sent.Y)) : anchor);
+            bool closeHeld = false;
+            try
+            {
+                Press();
+                Release();
+                await Task.Delay(50, token);
+                Press();
+                await Until(() => map.IsMouseCaptured && !map.IsPanning, "No double-click candidate");
+                if (map.Camera != start) throw new InvalidOperationException("Zoomed on press");
+                if (test == "double-close")
+                {
+                    closeHeld = true; // Keep the button down through map disposal.
+                    return;
+                }
+                if (dx != 0)
+                {
+                    Move(x + dx, y);
+                    await Task.Delay(100, token);
+                    CheckCursor();
+                }
+                if (test == "double-drag")
+                    await Until(() => map.IsPanning && map.IsMouseCaptured && map.Camera != start, "No drag");
+                else if (map.Camera != start) throw new InvalidOperationException("Moved before release");
+                if (test == "double-lost") map.ReleaseMouseCapture();
+                if (test == "double-wheel")
+                {
+                    Send(0x0800, data: 120);
+                    await Until(() => !map.IsMouseCaptured && map.Camera.Zoom == start.Zoom + .25, "Wheel ignored");
+                }
+                if (shift) SetShift(true);
+                Release();
+                await Until(() => !map.IsMouseCaptured, "Still captured");
+                await Task.Delay(100, token);
+            }
+            finally
+            {
+                if (!closeHeld) Release();
+                if (shiftDown) SetShift(false);
+            }
+
+            double expected = test switch
+            {
+                "double-wheel" => start.Zoom + .25,
+                "double-lost" or "double-drag" => start.Zoom,
+                _ => Math.Clamp(start.Zoom + (shift ? -1 : 1), 0, 30)
+            };
+            var actual = map.WorldAt(anchor);
+            var drift = Math.Max(Math.Abs(actual.X - world.X), Math.Abs(actual.Y - world.Y));
+            Note($"{test} zoom={map.Camera.Zoom} dx={dx / scale} drift={drift:R}");
+            if (map.Camera.Zoom != expected || !(drift <= 1e-7))
+                throw new InvalidOperationException("Wrong double-click zoom or anchor");
         }
 
         async Task Blocked()
@@ -580,6 +658,29 @@ internal sealed class ScreenCheck : IDisposable
         if (flags != 4) Foreground();
         if (SendInput(1, ref input, Marshal.SizeOf<Input>()) != 1)
             throw new InvalidOperationException($"SendInput flags={flags} sent=0/1 error={Marshal.GetLastWin32Error()}");
+    }
+
+    private void Press()
+    {
+        lock (button)
+        {
+            if (aborted) throw new OperationCanceledException("Double-click timed out");
+            Send(2);
+            pressed = true;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte key, byte scan, uint flags, nuint extra);
+
+    private void SetShift(bool down)
+    {
+        lock (button)
+        {
+            if (down && aborted) throw new OperationCanceledException("Double-click timed out");
+            keybd_event(0x10, 0, down ? 0u : 2u, 0);
+            shiftDown = down;
+        }
     }
 
     private void Release()

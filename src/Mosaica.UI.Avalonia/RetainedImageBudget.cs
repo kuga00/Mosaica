@@ -1,3 +1,5 @@
+using Mosaica.Hosting.Skia;
+
 namespace Mosaica.UI.Avalonia;
 
 // This bounds accepted worker images (Single/Separated) and their pan captures.
@@ -6,7 +8,7 @@ namespace Mosaica.UI.Avalonia;
 internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.MaxImagePixels)
 {
     // One backing image; the default ledger admits old accepted 2N + generation 4N.
-    internal const long MaxImagePixels = 24_000_000;
+    internal const long MaxImagePixels = RetainedImageLimits.MaxImagePixels;
     private readonly object _gate = new();
     private long _used;
     private long _releaseVersion;
@@ -16,16 +18,8 @@ internal sealed class RetainedImageBudget(long limit = 6 * RetainedImageBudget.M
     internal long Used { get { lock (_gate) return _used; } }
     internal long ReleaseVersion { get { lock (_gate) return _releaseVersion; } }
 
-    internal static bool TryCountPixels(double width, double height, double scale, out long pixels)
-    {
-        pixels = 0;
-        var w = Math.Ceiling(width * scale);
-        var h = Math.Ceiling(height * scale);
-        if (!double.IsFinite(w) || !double.IsFinite(h) || scale <= 0
-            || w < 1 || h < 1 || w > int.MaxValue || h > int.MaxValue) return false;
-        pixels = checked((long)w * (long)h);
-        return true;
-    }
+    internal static bool TryCountPixels(double width, double height, double scale, out long pixels) =>
+        RetainedImageLimits.TryCountPixels(width, height, scale, out pixels);
 
     internal Reservation? TryReserve(long pixels)
     {

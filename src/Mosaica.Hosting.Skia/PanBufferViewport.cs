@@ -1,12 +1,20 @@
 using Mosaica.Control;
 using Mosaica.Core;
 
-namespace Mosaica.UI.Avalonia;
+namespace Mosaica.Hosting.Skia;
 
 /// <summary>Buffer local tiles within image and coverage limits; never prefetch network margins.</summary>
 internal static class PanBufferViewport
 {
     internal const int MarginLogicalPixels = 500;
+
+    internal static bool ReachedThreshold(SizeD image, SizeD visible, double offsetX, double offsetY)
+    {
+        var marginX = (image.Width - visible.Width) / 2;
+        var marginY = (image.Height - visible.Height) / 2;
+        if (marginX <= 0 || marginY <= 0) return false;
+        return Math.Abs(offsetX) >= marginX / 2 || Math.Abs(offsetY) >= marginY / 2;
+    }
 
     internal static ViewportSnapshot Create(MapSnapshot snapshot)
     {
@@ -68,6 +76,6 @@ internal static class PanBufferViewport
             && error.Message.StartsWith("The requested coverage needs more than ", StringComparison.Ordinal);
 
     private static bool FitsImageBudget(double width, double height, double scale) =>
-        RetainedImageBudget.TryCountPixels(width, height, scale, out var pixels)
-        && pixels <= RetainedImageBudget.MaxImagePixels;
+        RetainedImageLimits.TryCountPixels(width, height, scale, out var pixels)
+        && pixels <= RetainedImageLimits.MaxImagePixels;
 }

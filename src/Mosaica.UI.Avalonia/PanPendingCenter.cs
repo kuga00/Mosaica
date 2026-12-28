@@ -3,6 +3,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 
 namespace Mosaica.UI.Avalonia;
 
@@ -92,11 +93,10 @@ public sealed partial class MapControl
 
     private bool ReachedPanBufferThreshold(ViewportSnapshot viewport, LngLat center)
     {
-        var marginX = (viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
-        var marginY = (viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
-        if (marginX <= 0 || marginY <= 0) return false;
+        var image = viewport.Metrics.LogicalSize;
+        if (image.Width <= Bounds.Width || image.Height <= Bounds.Height) return false;
         var offset = PanPreviewOffset(viewport, center);
-        return Math.Abs(offset.X) >= marginX / 2 || Math.Abs(offset.Y) >= marginY / 2;
+        return PanBufferViewport.ReachedThreshold(image, new SizeD(Bounds.Width, Bounds.Height), offset.X, offset.Y);
     }
 
     private bool IsCurrentPanCenterContext(PendingPanCenter pending) =>

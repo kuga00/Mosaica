@@ -72,7 +72,7 @@ internal static class Program
             e.Cancel = true;
             if (closing) return;
 #if WINDOWS_PROBE
-            check?.OnClosing(map);
+            if (check?.OnClosing(map) == false) return;
 #endif
             closing = true;
             int exitCode = 0;
@@ -126,7 +126,7 @@ internal static class Program
             if (check != null)
             {
                 await check.RunAsync(window, map, tiles, cancellation);
-                window.Close();
+                if (!closing) window.Close();
                 return;
             }
 #endif

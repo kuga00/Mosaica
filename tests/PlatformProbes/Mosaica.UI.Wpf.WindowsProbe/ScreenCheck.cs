@@ -25,6 +25,7 @@ internal sealed class ScreenCheck : IDisposable
     private volatile bool faulted;
     private volatile bool lostFocus;
     private bool done;
+    private long? closeDeadline;
     private bool pressed;
     private bool aborted;
     private readonly object button = new();
@@ -108,16 +109,13 @@ internal sealed class ScreenCheck : IDisposable
         map.Faulted += error => { faulted = true; Note($"FAIL Faulted: {error}"); };
     }
 
-    internal void OnClosing(WpfMap? map)
+    internal bool OnClosing(WpfMap? map)
     {
-        if (test != "close-rendering") return;
+        if (test != "close-rendering" || closeDeadline is not { } limit) return true;
         bool drawing = map?.IsDrawing == true;
+        done = drawing && Environment.TickCount64 < limit;
         Note($"CLOSING drawing={drawing}");
-        if (!drawing)
-        {
-            faulted = true;
-            Note("FAIL Not drawing at close");
-        }
+        return done;
     }
 
     private void Foreground()
@@ -159,16 +157,27 @@ internal sealed class ScreenCheck : IDisposable
             }
             else if (test == "close-rendering")
             {
-                window.Width = 1600;
-                window.Height = 1000;
                 var limit = Environment.TickCount64 + 5000;
-                while (!map.IsDrawing)
+                closeDeadline = limit;
+                try
                 {
-                    if (Environment.TickCount64 >= limit) throw new InvalidOperationException("Not drawing at close");
-                    await Task.Delay(1, token);
+                    window.Height = 1000;
+                    while (Environment.TickCount64 < limit)
+                    {
+                        window.Width = window.Width == 1600 ? 1592 : 1600;
+                        var retryAt = Math.Min(limit, Environment.TickCount64 + 250);
+                        while (Environment.TickCount64 < retryAt && !map.IsDrawing)
+                            await Task.Delay(1, token);
+                        if (!map.IsDrawing || Environment.TickCount64 >= limit) continue;
+
+                        // Closing runs synchronously. A missed draw leaves the window open for another resize.
+                        window.Close();
+                        if (done) return;
+                        await Task.Delay(16, token);
+                    }
+                    throw new InvalidOperationException("Not drawing at close");
                 }
-                done = true;
-                return;
+                finally { closeDeadline = null; }
             }
             else if (test is "resize" or "resize-burst")
             {

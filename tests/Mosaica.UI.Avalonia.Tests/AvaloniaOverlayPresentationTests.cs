@@ -50,46 +50,6 @@ public sealed partial class AvaloniaOverlayPresentationTests
 
     [Trait("Category", "E2E")]
     [Fact]
-    public async Task A8_OverlayOnlyUpdateReplacesPassWithoutFreshTileSubmissionAndRetainsMap()
-    {
-        await Stage1AcceptanceTests.RunOnUiThread(async () =>
-        {
-            var control = new MapControl();
-            var adapter = control.CreatePresentationAdapterForTesting();
-            adapter.SetAttached(true);
-            await using var model = new MapModel(adapter, Camera(), new MapViewport(80, 80, 1));
-            model.SetContent(CreateContent("source"));
-            await model.StartAsync();
-            await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
-            Assert.Null(control.AdapterOverlayOperationForTesting);
-            model.AddOverlay(new MapMarker("first", default, Red));
-            await Eventually(() => control.AdapterOverlayOperationForTesting is not null);
-
-            var retainedMap = EmptyAdapterOperation();
-            Assert.True(control.AdmitAdapterFrameForTesting(
-                adapter.CreateFrameIdentityForTesting(true, 1, 0, 1),
-                retainedMap,
-                model.Snapshot.Attribution));
-            var first = control.AdapterOverlayOperationForTesting!;
-            var generation = adapter.SessionGenerationForTesting;
-            var submission = adapter.SessionSubmissionRevisionForTesting;
-
-            model.UpdateOverlay(new MapMarker("first", new LngLat(1, 0), Red));
-            await Eventually(() => control.AdapterOverlayOperationForTesting?.SnapshotRevision == model.Snapshot.Revision);
-
-            Assert.NotSame(first, control.AdapterOverlayOperationForTesting);
-            Assert.Equal(1, first.DisposeCountForTesting);
-            Assert.Same(retainedMap, control.AdapterDrawOperationForTesting);
-            Assert.Equal(0, retainedMap.DisposeCountForTesting);
-            Assert.Equal(generation, adapter.SessionGenerationForTesting);
-            Assert.Equal(submission, adapter.SessionSubmissionRevisionForTesting);
-
-            await control.DisposeAsync();
-        });
-    }
-
-    [Trait("Category", "E2E")]
-    [Fact]
     public async Task A8_StaleApplyCannotReplaceNewerOverlayAcrossCameraAndViewportChanges()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -344,13 +304,6 @@ public sealed partial class AvaloniaOverlayPresentationTests
 
     private static IReadOnlyList<AttributionDeclarationInput> Inputs() =>
         [new(AttributionInputKind.Caller, 0, AttributionDeclaration.NotRequired("test"))];
-
-    private static FrameDrawOperation EmptyAdapterOperation() => new(
-        new ViewportSnapshot(
-            new CameraState(new WorldXY(0.5, 0.5), 2, 0, Insets.Zero),
-            new ViewportMetrics(new SizeD(80, 80), 1)),
-        Array.Empty<FrameDrawItem>(),
-        Array.Empty<PreparedTileLease<SkiaPreparedTile>>());
 
     private static async Task Eventually(Func<bool> condition)
     {

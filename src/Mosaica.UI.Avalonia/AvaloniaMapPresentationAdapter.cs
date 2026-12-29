@@ -13,7 +13,6 @@ namespace Mosaica.UI.Avalonia;
 internal enum MapPresentationMode
 {
     Unclaimed,
-    Legacy,
     AdapterVacant,
     AdapterLive,
     Unavailable,
@@ -2408,8 +2407,6 @@ public sealed partial class MapControl
         EnsureUiThread();
         if (_disposed || _presentationMode is MapPresentationMode.Disposed or MapPresentationMode.Unavailable)
             throw new ObjectDisposedException(nameof(MapControl));
-        if (_presentationMode == MapPresentationMode.Legacy)
-            throw new InvalidOperationException("Legacy presentation already owns this control.");
         if (_presentationMode == MapPresentationMode.AdapterLive)
             throw new InvalidOperationException("A presentation adapter is already live.");
         var adapter = new AvaloniaMapPresentationAdapter(this, this.IsAttachedToVisualTree());
@@ -2417,55 +2414,24 @@ public sealed partial class MapControl
         adapter.SubmitZoomRange(EffectiveZoomRange);
         _presentationAdapter = adapter;
         _presentationMode = MapPresentationMode.AdapterLive;
-        _interactiveRefresh.CancelWithoutRefresh();
-        _controller.Detach();
         RetireAdapterFrame();
         EnsureCompositionPresentation();
         return adapter;
     }
 
-    private void ClaimLegacyForTesting(bool synchronizeCamera = true)
+    private void AttachPresentationAdapter()
     {
-        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant)
-            throw new InvalidOperationException("Adapter presentation already owns this control.");
-        if (_presentationMode != MapPresentationMode.Unclaimed) return;
-        _presentationMode = MapPresentationMode.Legacy;
-        if (synchronizeCamera) CommitCamera();
-    }
-
-    private void ClaimLegacyProperty<T>(T? value) where T : class
-    {
-        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant)
-            throw new InvalidOperationException("Legacy properties cannot be used after adapter mode begins.");
-        if (value is null || _presentationMode != MapPresentationMode.Unclaimed) return;
-        _presentationMode = MapPresentationMode.Legacy;
-        CommitCamera();
-    }
-
-    private T? CoerceLegacyProperty<T>(T? value) where T : class
-    {
-        if (_presentationMode is MapPresentationMode.AdapterLive or MapPresentationMode.AdapterVacant)
-        {
-            throw new InvalidOperationException("Legacy properties cannot be used after adapter mode begins.");
-        }
-        return value;
-    }
-
-    private bool AttachPresentationAdapter()
-    {
-        if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        if (_presentationMode != MapPresentationMode.AdapterLive) return;
         _presentationAdapter!.SetAttached(true);
         EnsureCompositionPresentation();
-        return true;
     }
 
-    private bool DetachPresentationAdapter()
+    private void DetachPresentationAdapter()
     {
-        if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        if (_presentationMode != MapPresentationMode.AdapterLive) return;
         EndCompositionPresentation(PresentationInvalidation.Detach);
         ClearPanPreview();
         _presentationAdapter!.SetAttached(false);
-        return true;
     }
 
     private bool TryRenderPresentationAdapter(DrawingContext context)
@@ -4131,17 +4097,15 @@ public sealed partial class MapControl
         if (!_disposed) _presentationMode = MapPresentationMode.AdapterVacant;
     }
 
-    private bool NotifyAdapterCameraPropertyChanged()
+    private void NotifyAdapterCameraPropertyChanged()
     {
-        if (_adapterApply || _cameraBatch) return true;
+        if (_adapterApply || _cameraBatch) return;
         if (_presentationMode == MapPresentationMode.AdapterLive)
         {
             if (_panPreviewCandidateIdentity is not null || !_isPanning)
                 ClearPanPreview();
             _presentationAdapter!.RequestCamera(new MapCamera(Center, Zoom));
-            return true;
         }
-        return _presentationMode is MapPresentationMode.AdapterVacant or MapPresentationMode.Unclaimed;
     }
 
     private bool RequestAdapterCamera(LngLat center, double zoom)
@@ -4467,11 +4431,9 @@ public sealed partial class MapControl
 
     private ViewportSnapshot GetInputViewport()
     {
-        // Before a map is claimed, property changes do not update the controller.
-        if (_presentationMode == MapPresentationMode.Unclaimed)
+        if (_presentationMode != MapPresentationMode.AdapterLive)
             return new ViewportSnapshot(CreateCamera(Center, Zoom),
                 new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
-        if (_presentationMode != MapPresentationMode.AdapterLive) return _controller.Viewport;
         return new ViewportSnapshot(
             CreateCamera((_isPanning ? _panInputCenter : null)
                 ?? (_panPreviewMovementDisabled ? null : _panPreviewCenter) ?? Center, Zoom),

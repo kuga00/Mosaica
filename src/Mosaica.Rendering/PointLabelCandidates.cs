@@ -800,8 +800,8 @@ internal sealed partial class PointLabelCandidatePlanner
         HostingFrameId? hostingFrame,
         LabelPathPresentationLease? presentationLease)
     {
-        // The presentation lifetime is admitted by MapSession and transferred
-        // to MapFrame.  The planner is record-only: it must never create or
+        // The hosting session admits the presentation lifetime and transfers
+        // it to its frame.  The planner is record-only: it must never create or
         // terminate a standalone scope because that would split D5b-D8 from
         // the real frame and let cap/no-op frames escape their bound.
         return PrepareFrameCoreUnscoped(

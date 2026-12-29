@@ -6058,47 +6058,6 @@ public sealed partial class D1PresentationAdapterTests
 
     [Trait("Category", "E2E")]
     [Fact]
-    public void A2_ModeExclusivityVacantRecreateAndCanonicalBoundsAreExact()
-    {
-        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
-        {
-            var control = new MapControl();
-            Assert.Equal(MapPresentationMode.Unclaimed, control.PresentationModeForTesting);
-            control.Center = new LngLat(10, 20);
-            Assert.Equal(MapPresentationMode.Unclaimed, control.PresentationModeForTesting);
-
-            var first = control.CreatePresentationAdapterForTesting();
-            Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
-            Assert.Throws<InvalidOperationException>(() => control.CreatePresentationAdapterForTesting());
-            Assert.Throws<InvalidOperationException>(() => control.Source = new Source("s"));
-
-            first.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            Assert.Equal(MapPresentationMode.AdapterVacant, control.PresentationModeForTesting);
-            var tentative = new LngLat(11, 21);
-            control.Center = tentative;
-            var second = control.CreatePresentationAdapterForTesting();
-            Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
-            second.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            control.DisposeAsync().AsTask().GetAwaiter().GetResult();
-
-            // C1: non-default bounds no longer block adapter mode; the adapter
-            // records the effective range for the model it will be bound to.
-            var bounded = new MapControl { MinimumZoom = 1 };
-            var boundedAdapter = bounded.CreatePresentationAdapterForTesting();
-            Assert.Equal(MapZoomRange.Normalize(1, TileId.MaxZoomLevel),
-                ((IMapZoomRangeInputAdapter)boundedAdapter).ZoomRangeInput.Requested);
-            boundedAdapter.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            bounded.DisposeAsync().AsTask().GetAwaiter().GetResult();
-
-            var legacy = new MapControl { Source = new Source("s") };
-            Assert.Equal(MapPresentationMode.Legacy, legacy.PresentationModeForTesting);
-            Assert.Throws<InvalidOperationException>(() => legacy.CreatePresentationAdapterForTesting());
-            legacy.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        });
-    }
-
-    [Trait("Category", "E2E")]
-    [Fact]
     public async Task A3_A4_ApplyMapsAtomicSnapshotToOneMultiSourceSessionAndCorrectsEqualRevision()
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
@@ -6866,7 +6825,7 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 var clock = new InertiaClock();
-                var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock)
+                var control = new MapControl(animationFrameScheduler: null, timeProvider: clock)
                     { Width = 256, Height = 256 };
                 var window = new Window { Width = 256, Height = 256, Content = control, Background = Brushes.White };
                 try
@@ -7181,108 +7140,6 @@ public sealed partial class D1PresentationAdapterTests
                     count++;
                 }
                 Assert.True(count > 0, $"Expected {(red ? "point A" : "line B")} ink in {expected}.");
-            }
-        });
-    }
-
-    [Trait("Category", "E2E")]
-    [Fact]
-    public async Task A6_A7_DeterministicAdmissionRejectsEveryStaleIdentityAndOwnsEveryFrameExactlyOnce()
-    {
-        await Stage1AcceptanceTests.RunOnUiThread(async () =>
-        {
-            var control = new MapControl();
-            var model = default(MapModel);
-            try
-            {
-                var adapter = control.CreatePresentationAdapterForTesting();
-                adapter.SetAttached(true);
-                var contentA = CreateContent("a");
-                model = new MapModel(adapter, new MapCamera(new LngLat(0, 0), 1), new MapViewport(80, 80, 1));
-                model.SetContent(contentA.Content);
-                await model.StartAsync();
-                await Eventually(() => adapter.IsInputEnabled);
-                var revisionA = model.Snapshot.Revision;
-                var bindingsA = contentA.Content.Sources.Select(static source => source.ResourceKey.BindingId).ToArray();
-
-                var old = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(false, 1, 0, 1), old));
-                Assert.Equal(0, old.DisposeCountForTesting);
-
-                var contentB = CreateContent("b");
-                model.SetContent(contentB.Content);
-                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision
-                    && adapter.SessionGenerationForTesting > 0);
-                var revisionB = model.Snapshot.Revision;
-                Assert.Same(old, control.AdapterDrawOperationForTesting);
-
-                var emptyPartial = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(false, 0, 0, 2), emptyPartial));
-                Assert.Equal(1, emptyPartial.DisposeCountForTesting);
-
-                var firstPartial = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(false, 1, 0, 3), firstPartial));
-                Assert.Equal(1, old.DisposeCountForTesting);
-
-                var richerPartial = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(false, 2, 1, 4), richerPartial));
-                Assert.Equal(1, firstPartial.DisposeCountForTesting);
-
-                var complete = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 2, 1, 5), complete));
-                Assert.Equal(1, richerPartial.DisposeCountForTesting);
-
-                var regression = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(false, 9, 9, 6), regression));
-                Assert.Equal(1, regression.DisposeCountForTesting);
-                Assert.Same(complete, control.AdapterDrawOperationForTesting);
-
-                var oldRevision = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 9, 9, 7, snapshotRevision: revisionA), oldRevision));
-                Assert.Equal(1, oldRevision.DisposeCountForTesting);
-                Assert.Equal(revisionB, control.AdapterFrameIdentityForTesting!.Value.SnapshotRevision);
-
-                var oldBinding = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 9, 9, 8, bindingIds: bindingsA), oldBinding));
-                Assert.Equal(1, oldBinding.DisposeCountForTesting);
-
-                adapter.SetAttached(false);
-                var detachedQueued = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 9, 9, 9), detachedQueued));
-                Assert.Equal(1, detachedQueued.DisposeCountForTesting);
-                Assert.Same(complete, control.AdapterDrawOperationForTesting);
-
-                adapter.SetAttached(true);
-                var reattachedLatest = EmptyAdapterOperation();
-                Assert.True(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 9, 9, 10), reattachedLatest));
-                Assert.Equal(1, complete.DisposeCountForTesting);
-
-                model.SetContent(null);
-                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
-                Assert.Null(control.AdapterDrawOperationForTesting);
-                Assert.Equal(1, reattachedLatest.DisposeCountForTesting);
-
-                var postNullQueued = EmptyAdapterOperation();
-                Assert.False(control.AdmitAdapterFrameForTesting(
-                    adapter.CreateFrameIdentityForTesting(true, 9, 9, 11,
-                        snapshotRevision: revisionB, bindingIds: contentB.Content.Sources.Select(static source => source.ResourceKey.BindingId).ToArray()),
-                    postNullQueued));
-                Assert.Equal(1, postNullQueued.DisposeCountForTesting);
-            }
-            finally
-            {
-                if (model is not null) await model.DisposeAsync();
-                await control.DisposeAsync();
             }
         });
     }
@@ -7880,25 +7737,6 @@ public sealed partial class D1PresentationAdapterTests
                 await control.DisposeAsync();
             }
         });
-    }
-
-    [Fact]
-    public void A6_FrameDrawOwnershipAlwaysInvokesCustomSinkOnSuccess()
-    {
-        var operation = EmptyAdapterOperation();
-        var sink = new CapturingCustomSink();
-        try
-        {
-            FrameDrawOwnership.Transfer(operation, sink.Accept, operation.Dispose);
-
-            Assert.Equal(1, sink.AcceptCount);
-            Assert.Equal(1, sink.CapturedCount);
-            Assert.Equal(0, operation.DisposeCountForTesting);
-        }
-        finally
-        {
-            operation.Dispose();
-        }
     }
 
     [Trait("Category", "E2E")]
@@ -9752,7 +9590,7 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var clock = new InertiaClock();
-            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
+            var control = new MapControl(animationFrameScheduler: null, timeProvider: clock);
             // Keep colored edges of attribution text from being counted as part of the red line.
             control.AttributionDisplayMode = AttributionDisplayMode.HostProvided;
             var window = new Window { Width = 64, Height = 64, Content = control };
@@ -11319,7 +11157,7 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var clock = new InertiaClock();
-            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
+            var control = new MapControl(animationFrameScheduler: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
@@ -13365,12 +13203,13 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var unclaimed = new MapControl();
-            var originalSessionViewport = unclaimed.Viewport;
+            Assert.Null(unclaimed.StyleEntryAdapterForTesting);
             unclaimed.Center = new LngLat(30, 10);
             unclaimed.Zoom = 5;
             Assert.Equal(MapPresentationMode.Unclaimed, unclaimed.PresentationModeForTesting);
-            Assert.Equal(originalSessionViewport, unclaimed.Viewport);
+            Assert.Null(unclaimed.StyleEntryAdapterForTesting);
             var firstAdapter = unclaimed.CreatePresentationAdapterForTesting();
+            Assert.False(firstAdapter.IsSessionRunningForTesting);
             Assert.Equal(0UL, firstAdapter.InputSequenceForTesting);
             await firstAdapter.DisposeAsync();
 
@@ -13416,25 +13255,22 @@ public sealed partial class D1PresentationAdapterTests
             window.Show();
             try
             {
-                Assert.Null(control.Source);
-                Assert.Null(control.Style);
-                Assert.Null(control.StyleRuntimeBinding);
+                Assert.Null(control.StyleEntryModelForTesting);
+                Assert.Null(control.StyleEntryAdapterForTesting);
                 Assert.Equal(MapPresentationMode.Unclaimed, control.PresentationModeForTesting);
 
-                var controllerViewport = control.Viewport;
-                var submitCount = control.SubmitCount;
+                var metrics = control.SynchronizedViewportMetricsForTesting;
                 var invalidateCount = control.InvalidateRequestCount;
-                var refreshPending = control.IsAnimationFramePendingForTesting;
                 control.Center = new LngLat(30, 10);
                 control.Zoom = 5;
 
                 Assert.Equal(MapPresentationMode.Unclaimed, control.PresentationModeForTesting);
-                Assert.Equal(controllerViewport, control.Viewport);
-                Assert.Equal(submitCount, control.SubmitCount);
+                Assert.Equal(metrics, control.SynchronizedViewportMetricsForTesting);
+                Assert.Null(control.StyleEntryAdapterForTesting);
                 Assert.Equal(invalidateCount, control.InvalidateRequestCount);
-                Assert.Equal(refreshPending, control.IsAnimationFramePendingForTesting);
 
                 var adapter = control.CreatePresentationAdapterForTesting();
+                Assert.False(adapter.IsSessionRunningForTesting);
                 var reverseEvents = 0;
                 adapter.CameraRequested += (_, _) => reverseEvents++;
                 Assert.Equal(0UL, adapter.InputSequenceForTesting);
@@ -13456,33 +13292,6 @@ public sealed partial class D1PresentationAdapterTests
             {
                 window.Close();
                 await control.DisposeAsync();
-            }
-        });
-    }
-
-    [Trait("Category", "E2E")]
-    [Fact]
-    public void A5_TentativeCameraSynchronizesWhenLegacyIsClaimed()
-    {
-        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
-        {
-            var control = new MapControl();
-            try
-            {
-                var center = new LngLat(30, 10);
-                control.Center = center;
-                control.Zoom = 5;
-                Assert.Equal(MapPresentationMode.Unclaimed, control.PresentationModeForTesting);
-
-                control.Source = new Source("legacy");
-
-                Assert.Equal(MapPresentationMode.Legacy, control.PresentationModeForTesting);
-                Assert.Equal(WebMercator.Project(center), control.Viewport.Camera.CenterWorld);
-                Assert.Equal(5, control.Viewport.Camera.Zoom);
-            }
-            finally
-            {
-                control.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
         });
     }
@@ -13586,12 +13395,20 @@ public sealed partial class D1PresentationAdapterTests
 
             var controlDispose = control.DisposeAsync().AsTask();
             await barrierEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var secondControlDispose = control.DisposeAsync().AsTask();
             var modelDispose = model.DisposeAsync().AsTask();
-            Assert.False(controlDispose.IsCompleted);
-            Assert.False(modelDispose.IsCompleted);
+            try
+            {
+                Assert.False(controlDispose.IsCompleted);
+                Assert.False(secondControlDispose.IsCompleted);
+                Assert.False(modelDispose.IsCompleted);
+            }
+            finally
+            {
+                releaseBarrier.TrySetResult();
+            }
 
-            releaseBarrier.TrySetResult();
-            await Task.WhenAll(controlDispose, modelDispose).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(controlDispose, secondControlDispose, modelDispose).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(MapPresentationMode.Disposed, control.PresentationModeForTesting);
             await control.DisposeAsync();
             await model.DisposeAsync();
@@ -13691,36 +13508,6 @@ public sealed partial class D1PresentationAdapterTests
             {
                 await control.DisposeAsync();
             }
-        });
-    }
-
-    [Trait("Category", "E2E")]
-    [Fact]
-    public void P2_LegacyPropertiesRejectNullAndNonNullSettersAfterAdapterClaim()
-    {
-        Stage1AcceptanceTests.RunOnHeadlessUi(() =>
-        {
-            var control = new MapControl();
-            var adapter = control.CreatePresentationAdapterForTesting();
-            var setup = CreateContent("s");
-
-            Assert.Throws<InvalidOperationException>(() => control.Source = setup.Sources[0]);
-            Assert.Throws<InvalidOperationException>(() => control.Style = setup.Content.Style.Style);
-            Assert.Throws<InvalidOperationException>(() => control.StyleRuntimeBinding = setup.Content.RuntimeBinding);
-            Assert.Throws<InvalidOperationException>(() => control.SetValue(MapControl.SourceProperty, null));
-            Assert.Throws<InvalidOperationException>(() => control.SetValue(MapControl.StyleProperty, null));
-            Assert.Throws<InvalidOperationException>(() => control.SetValue(MapControl.StyleRuntimeBindingProperty, null));
-            Assert.Null(control.Source);
-            Assert.Null(control.Style);
-            Assert.Null(control.StyleRuntimeBinding);
-            Assert.Equal(MapPresentationMode.AdapterLive, control.PresentationModeForTesting);
-
-            adapter.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            Assert.Throws<InvalidOperationException>(() => control.Source = null);
-            Assert.Throws<InvalidOperationException>(() => control.Style = null);
-            Assert.Throws<InvalidOperationException>(() => control.StyleRuntimeBinding = null);
-            Assert.Equal(MapPresentationMode.AdapterVacant, control.PresentationModeForTesting);
-            control.DisposeAsync().AsTask().GetAwaiter().GetResult();
         });
     }
 
@@ -14111,6 +13898,9 @@ public sealed partial class D1PresentationAdapterTests
             Environment.SetEnvironmentVariable("MOSAICA_FRAME_TRACE", originalTraceVariable);
         }
     }
+
+    internal static MapContent ContentForIndependentCameraRange() =>
+        CreatePixelContent("range", "#ff0000", "credit", pyramid: new TilePyramidSpec(2, 4, wrapX: true)).Content;
 
     private static Setup CreatePixelContent(string id, string color, string credit, byte[]? tile = null,
         bool includeEmptySymbol = false, TilePyramidSpec? pyramid = null, string? background = null)
@@ -14678,13 +14468,6 @@ public sealed partial class D1PresentationAdapterTests
         await model.StartAsync();
         return model.Snapshot;
     }
-
-    private static FrameDrawOperation EmptyAdapterOperation() => new(
-        new ViewportSnapshot(
-            new CameraState(new WorldXY(0.5, 0.5), 1, 0, Insets.Zero),
-            new ViewportMetrics(new SizeD(80, 80), 1)),
-        Array.Empty<FrameDrawItem>(),
-        Array.Empty<PreparedTileLease<SkiaPreparedTile>>());
 
     private static async Task SettleSeparatedInitialFrame(Window window, MapControl control,
         AvaloniaMapPresentationAdapter adapter)

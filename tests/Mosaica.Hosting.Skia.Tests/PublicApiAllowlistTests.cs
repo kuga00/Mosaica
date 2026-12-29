@@ -10,7 +10,7 @@ public sealed class PublicApiAllowlistTests
     [Fact]
     public void HostingFriendAssembliesIncludeOnlyTheApprovedInternalConsumers()
     {
-        var friends = typeof(MapSession).Assembly
+        var friends = typeof(MultiSourceMapSession).Assembly
             .GetCustomAttributes<InternalsVisibleToAttribute>()
             .Select(attribute => attribute.AssemblyName)
             .OrderBy(name => name, StringComparer.Ordinal)
@@ -57,7 +57,7 @@ public sealed class PublicApiAllowlistTests
         Assert.Equal(typeof(ValueTask<HeadlessRenderResult>), render.ReturnType);
         Assert.Equal(new[] { typeof(Mosaica.Control.MapSnapshot), typeof(HeadlessRenderOptions), typeof(CancellationToken) },
             render.GetParameters().Select(static parameter => parameter.ParameterType));
-        Assert.DoesNotContain(typeof(MapSession).Assembly.GetExportedTypes()
+        Assert.DoesNotContain(typeof(MultiSourceMapSession).Assembly.GetExportedTypes()
                 .SelectMany(static type => type.GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)),
             static member => member.ToString()!.Contains("SkiaSharp", StringComparison.Ordinal)
                              || member.ToString()!.Contains("Avalonia", StringComparison.Ordinal));
@@ -108,18 +108,6 @@ public sealed class PublicApiAllowlistTests
             References(Path.Combine(root, "src", "Mosaica.Hosting.Skia", "Mosaica.Hosting.Skia.csproj")));
         Assert.DoesNotContain("Mosaica.Hosting.Skia",
             References(Path.Combine(root, "src", "Mosaica.Control", "Mosaica.Control.csproj")));
-    }
-
-    [Fact]
-    public void InvalidationPayloadContainsOnlyGenerationAndSubmissionRevision()
-    {
-        var properties = typeof(MapFrameInvalidatedEventArgs)
-            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Select(static property => property.Name)
-            .OrderBy(static name => name, StringComparer.Ordinal)
-            .ToArray();
-
-        Assert.Equal(new[] { "Generation", "SubmissionRevision" }, properties);
     }
 
     private static string FindRepositoryRoot()

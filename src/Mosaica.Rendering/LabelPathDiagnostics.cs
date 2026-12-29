@@ -250,7 +250,7 @@ internal readonly record struct LabelTraceId(
             CompositeLabelIdentityContext.Resolve(prepared, placement));
 }
 
-/// <summary>Identity of a real MapSession frame, captured under its gate.</summary>
+/// <summary>Identity of a hosting frame, captured under the session gate.</summary>
 internal readonly record struct HostingFrameId(
     long Generation,
     long SubmissionRevision,
@@ -1484,7 +1484,7 @@ internal sealed class LabelPathPresentationRecordHandle
 }
 
 /// <summary>
-/// Terminal capability held by MapSession until MapFrame construction has
+/// Terminal capability held by the hosting session until frame construction has
 /// succeeded. Adoption is the single ownership move to the caller-owned frame.
 /// </summary>
 internal sealed class LabelPathPresentationTerminalCapability
@@ -1966,9 +1966,8 @@ internal sealed class LabelPathDiagnosticCollector
     }
 
     /// <summary>
-    /// Performs only the canonical state transition. This method is used by
-    /// MapController while its gate is held; it deliberately does not create
-    /// an event, invoke a callback, or publish a writer signal.
+    /// Performs the canonical state transition without creating an event,
+    /// invoking a callback, or publishing a writer signal.
     /// </summary>
     internal bool CaptureUiInvalidationRetirement(
         UiInvalidationTraceId identity,

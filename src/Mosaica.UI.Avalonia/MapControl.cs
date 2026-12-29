@@ -7,10 +7,8 @@ using Avalonia.Rendering;
 using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
-using Mosaica.Core.Sources;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
-using Mosaica.Style;
 using Avalonia.Threading;
 
 namespace Mosaica.UI.Avalonia;
@@ -209,10 +207,8 @@ internal static class FrameTraceClassification
 public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsyncDisposable
 {
     private static long _nextFrameTraceSessionId;
-    private readonly MapController _controller;
     private readonly FrameTraceCollector? _frameTraceCollector;
     private readonly Action<FrameTraceRecord>? _frameTraceSink;
-    private readonly CameraRefreshCoalescer _interactiveRefresh;
     private R0CorrelationCollector? _r0CorrelationCollector;
     private long _nextR0RequestSequence;
     private bool _cameraBatch;
@@ -220,15 +216,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private Task? _disposeTask;
     private Task? _adapterControlDisposeTask;
     private Exception? _disposeFault;
-    private bool _runtimeBindingTransition;
-    private static readonly AsyncLocal<Func<bool>?> StyleControllerDispatchObserver = new();
-    private static readonly AsyncLocal<Func<Action, Action>?> RuntimeInvalidatePostWrapperObserver = new();
-    private static readonly AsyncLocal<Func<Task>?> DisposeControllerObserver = new();
     private static readonly AsyncLocal<Action?> InvalidateVisualObserver = new();
-    private static readonly AsyncLocal<Action?> ReadyAdmissionBeforeCommitObserver = new();
-    private string? _sourceStyleDiagnostic;
-    private TileVisibilitySnapshot? _tileVisibilitySnapshot;
-    private long _appliedTileVisibilityRevision = -1;
     private readonly MapInputInteraction _inputInteraction = new();
     private bool _isPanning => _inputInteraction.IsPanning;
     private object _panInteractionEpoch => _inputInteraction.Epoch;
@@ -275,7 +263,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     static MapControl()
     {
-        AffectsRender<MapControl>(CenterProperty, ZoomProperty, StyleProperty, SourceProperty);
+        AffectsRender<MapControl>(CenterProperty, ZoomProperty);
         AttributionDisplayModeProperty.Changed.AddClassHandler<MapControl>(
             static (control, _) => control.OnAttributionDisplayModeChanged());
         CenterProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnCenterChanged(args));
@@ -284,38 +272,19 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             static (control, args) => control.OnMinimumZoomChanged(args));
         MaximumZoomProperty.Changed.AddClassHandler<MapControl>(
             static (control, args) => control.OnMaximumZoomChanged(args));
-        StyleProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnStyleChanged(args));
-        StyleRuntimeBindingProperty.Changed.AddClassHandler<MapControl>(
-            static (control, args) => control.OnStyleRuntimeBindingChanged(args));
-        SourceProperty.Changed.AddClassHandler<MapControl>(static (control, args) => control.OnSourceChanged(args));
         StyleUriProperty.Changed.AddClassHandler<MapControl>(static (control, _) => control.OnStyleUriChanged());
         StyleLoadOptionsProperty.Changed.AddClassHandler<MapControl>(static (control, _) => control.OnStyleLoadOptionsChanged());
-        IsTileVisibilityDiagnosticsEnabledProperty.Changed.AddClassHandler<MapControl>(
-            static (control, args) => control.OnTileVisibilityDiagnosticsEnabledChanged(args));
     }
 
     /// <summary>Creates a map control without a style.</summary>
     public MapControl()
-        : this(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: null)
-    {
-    }
-
-    internal MapControl(IAnimationFrameScheduler? animationFrameScheduler)
-        : this(animationFrameScheduler, coordinatorOptions: null, timeProvider: null)
+        : this(animationFrameScheduler: null, timeProvider: null)
     {
     }
 
     internal MapControl(
         IAnimationFrameScheduler? animationFrameScheduler,
-        TileLoadCoordinatorOptions? coordinatorOptions)
-        : this(animationFrameScheduler, coordinatorOptions, timeProvider: null)
-    {
-    }
-
-    internal MapControl(
-        IAnimationFrameScheduler? animationFrameScheduler,
-        TileLoadCoordinatorOptions? coordinatorOptions,
-        TimeProvider? timeProvider)
+        TimeProvider? timeProvider = null)
     {
         _separatedImageBudget = new()
         {
@@ -333,22 +302,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 handler?.ReleaseStandIn();
             },
         };
-        var camera = new CameraState(WebMercator.Project(new LngLat(0, 0)), 0, 0, Insets.Zero);
-        _controller = new MapController(
-            new ViewportSnapshot(camera, new ViewportMetrics(new SizeD(0, 0), 1)),
-            renderer: null,
-            coordinatorOptions,
-            readyNotification: OnReadyNotification,
-            timeProvider: timeProvider,
-            tileVisibilityNotification: OnTileVisibilityNotification,
-            runtimeInvalidate: OnRuntimeInvalidate);
         _frameTraceCollector = TryCreateFrameTraceCollector();
         _frameTraceSink = _frameTraceCollector is null ? null : RecordFrameTrace;
         _animationClock = timeProvider ?? TimeProvider.System;
         _animationScheduler = animationFrameScheduler ?? new AvaloniaAnimationFrameScheduler(this);
-        _interactiveRefresh = new CameraRefreshCoalescer(
-            _animationScheduler,
-            _controller.Refresh);
         Focusable = true;
     }
 
@@ -389,48 +346,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         AvaloniaProperty.Register<MapControl, double>(
             nameof(Zoom), defaultValue: 0, coerce: static (control, value) => ((MapControl)control).CoerceZoom(value));
 
-    internal static readonly StyledProperty<CompiledStyle?> StyleProperty =
-        AvaloniaProperty.Register<MapControl, CompiledStyle?>(
-            nameof(Style), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
-
-    internal static readonly StyledProperty<StyleRuntimeBinding?> StyleRuntimeBindingProperty =
-            AvaloniaProperty.Register<MapControl, StyleRuntimeBinding?>(
-                nameof(StyleRuntimeBinding),
-                coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
-
-    internal static Func<bool>? StyleControllerDispatchForTesting
-    {
-        get => StyleControllerDispatchObserver.Value;
-        set => StyleControllerDispatchObserver.Value = value;
-    }
-
-    internal static Func<Action, Action>? RuntimeInvalidatePostWrapperForTesting
-    {
-        get => RuntimeInvalidatePostWrapperObserver.Value;
-        set => RuntimeInvalidatePostWrapperObserver.Value = value;
-    }
-
-    internal static Func<Task>? DisposeControllerForTesting
-    {
-        get => DisposeControllerObserver.Value;
-        set => DisposeControllerObserver.Value = value;
-    }
-
     internal static Action? InvalidateVisualObserverForTesting
     {
         get => InvalidateVisualObserver.Value;
         set => InvalidateVisualObserver.Value = value;
     }
-
-    internal static Action? ReadyAdmissionBeforeCommitObserverForTesting
-    {
-        get => ReadyAdmissionBeforeCommitObserver.Value;
-        set => ReadyAdmissionBeforeCommitObserver.Value = value;
-    }
-
-    internal static readonly StyledProperty<IMvtTileSource?> SourceProperty =
-        AvaloniaProperty.Register<MapControl, IMvtTileSource?>(
-            nameof(Source), coerce: static (control, value) => ((MapControl)control).CoerceLegacyProperty(value));
 
     /// <summary>Identifies the AttributionDisplayMode property for Avalonia bindings.</summary>
     public static readonly StyledProperty<AttributionDisplayMode> AttributionDisplayModeProperty =
@@ -446,23 +366,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         AvaloniaProperty.RegisterDirect<MapControl, AttributionSnapshot?>(
             nameof(CurrentAttribution),
             static control => control.CurrentAttribution);
-
-    /// <summary>Enables the opt-in tile visibility diagnostic capture and poll.</summary>
-    internal static readonly StyledProperty<bool> IsTileVisibilityDiagnosticsEnabledProperty =
-        AvaloniaProperty.Register<MapControl, bool>(
-            nameof(IsTileVisibilityDiagnosticsEnabled), defaultValue: false);
-
-    internal static readonly DirectProperty<MapControl, string?> SourceStyleDiagnosticProperty =
-        AvaloniaProperty.RegisterDirect<MapControl, string?>(
-            nameof(SourceStyleDiagnostic),
-            static control => control.SourceStyleDiagnostic);
-
-    /// <summary>Read-only current tile visibility diagnostic snapshot.</summary>
-    internal static readonly DirectProperty<MapControl, TileVisibilitySnapshot?>
-        TileVisibilitySnapshotProperty =
-            AvaloniaProperty.RegisterDirect<MapControl, TileVisibilitySnapshot?>(
-                nameof(TileVisibilitySnapshot),
-                static control => control.TileVisibilitySnapshot);
 
     /// <summary>Geographic position at the center of the map.</summary>
     public LngLat Center
@@ -528,51 +431,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    internal CompiledStyle? Style
-    {
-        get => GetValue(StyleProperty);
-        set
-        {
-            EnsureUiThread();
-            if (_disposed)
-            {
-                return;
-            }
-
-            SetValue(StyleProperty, value);
-        }
-    }
-
-    internal StyleRuntimeBinding? StyleRuntimeBinding
-    {
-        get => GetValue(StyleRuntimeBindingProperty);
-        set
-        {
-            EnsureUiThread();
-            if (_disposed)
-            {
-                return;
-            }
-
-            SetValue(StyleRuntimeBindingProperty, value);
-        }
-    }
-
-    internal IMvtTileSource? Source
-    {
-        get => GetValue(SourceProperty);
-        set
-        {
-            EnsureUiThread();
-            if (_disposed)
-            {
-                return;
-            }
-
-            SetValue(SourceProperty, value);
-        }
-    }
-
     /// <summary>Selects built-in credits or attribution displayed by the application.</summary>
     public AttributionDisplayMode AttributionDisplayMode
     {
@@ -590,63 +448,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal event EventHandler<AttributionSnapshotChangedEventArgs>? AttributionSnapshotChanged;
 
-    /// <summary>Gets or sets whether tile visibility diagnostics are enabled.</summary>
-    /// <remarks>
-    /// Disabled by default. Enabling updates <see cref="TileVisibilitySnapshot"/>.
-    /// Read the notification delivery notes before subscribing.
-    /// </remarks>
-    internal bool IsTileVisibilityDiagnosticsEnabled
-    {
-        get => GetValue(IsTileVisibilityDiagnosticsEnabledProperty);
-        set
-        {
-            EnsureUiThread();
-            if (_disposed)
-            {
-                return;
-            }
-
-            SetValue(IsTileVisibilityDiagnosticsEnabledProperty, value);
-        }
-    }
-
-    internal string? SourceStyleDiagnostic => _sourceStyleDiagnostic;
-
-    /// <summary>Gets the current diagnostic snapshot, or <see langword="null"/> when off.</summary>
-    /// <remarks>
-    /// <para>
-    /// <b>Notifications may arrive during rendering.</b> Some observations
-    /// are made inside <see cref="Render"/>, which delivers notifications
-    /// synchronously on the UI thread. Modifying a control directly
-    /// in the handler can invalidate a visual during rendering, causing
-    /// Avalonia to throw <see cref="InvalidOperationException"/>.
-    /// </para>
-    /// <para>
-    /// Defer display updates to the next dispatcher turn.
-    /// Use <c>Dispatcher.UIThread.Post(..., DispatcherPriority.Background)</c>.
-    /// </para>
-    /// <para>
-    /// Keep handlers short and do not call map APIs directly from them.
-    /// The map may still be updating internal state. Lengthy handlers block
-    /// that work and calling back into the map causes reentrancy.
-    /// </para>
-    /// </remarks>
-    internal TileVisibilitySnapshot? TileVisibilitySnapshot => _tileVisibilitySnapshot;
-
-    internal event EventHandler<LegacyMapCameraChangedEventArgs>? LegacyCameraChanged;
-
-    internal MapController Controller
-    {
-        get
-        {
-            ClaimLegacyForTesting();
-            return _controller;
-        }
-    }
-    internal ViewportSnapshot Viewport => _controller.Viewport;
-    internal IReadOnlyList<TilePlacement> Placements => _controller.Placements;
-    internal long Epoch => _controller.Epoch;
-    internal long SubmitCount => _controller.SubmitCount;
     internal int InvalidateRequestCount => Volatile.Read(ref _invalidateRequestCount);
     internal R0CorrelationCollector? R0CorrelationCollectorForTesting =>
         Volatile.Read(ref _r0CorrelationCollector);
@@ -719,13 +520,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         return true;
     }
 
-    internal void ApplyReadyNotificationForTesting(MapController.ReadyNotification notification) =>
-        ApplyReadyNotification(notification);
-
-    internal void RuntimeInvalidateForTesting(long generation) => OnRuntimeInvalidate(generation);
     internal int RenderPassCountForTesting => Volatile.Read(ref _renderPassCount);
-    internal bool IsAnimationFramePendingForTesting => _interactiveRefresh.IsFramePending;
-    internal Exception? DisposeFaultForTesting => _disposeFault;
     internal Action? FrameTraceRecordFailureForTesting { get; set; }
     internal FrameTraceRecord[] FrameTraceRecordsForTesting => _frameTraceCollector?.Snapshot() ?? [];
 
@@ -846,19 +641,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     internal void UpdatePresentationViewportForTesting(SizeD logicalSize, double deviceScale) =>
         UpdatePresentationViewport(logicalSize, deviceScale);
 
-    /// <summary>Sets Center and Zoom as one camera transaction.</summary>
-    internal void SetCamera(LngLat center, double zoom)
-    {
-        EnsureUiThread();
-        if (_disposed)
-        {
-            return;
-        }
-
-        ClaimLegacyForTesting(synchronizeCamera: false);
-        ApplyCamera(center, zoom);
-    }
-
     /// <summary>Exposes the map to assistive technology as a named map control.</summary>
     protected override AutomationPeer OnCreateAutomationPeer() => new MapControlAutomationPeer(this);
 
@@ -887,17 +669,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_hitTopLevel is { } hitTopLevel) hitTopLevel.ScalingChanged += OnHitScalingChanged;
         StartStyleRequestIfReady(Bounds.Size);
         if (!EndPanInertia(commit: false)) ResetWheelInput();
-        if (AttachPresentationAdapter())
-        {
-            UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
-            RequestInvalidate();
-            return;
-        }
-        _interactiveRefresh.CancelWithoutRefresh();
-        _controller.Attach();
-        UpdateViewportMetrics(
-            new SizeD(Bounds.Width, Bounds.Height),
-            GetRenderScaling());
+        AttachPresentationAdapter();
+        UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
         RequestInvalidate();
     }
 
@@ -914,16 +687,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        StopPointerInteraction(refreshCoverage: false);
+        StopPointerInteraction();
         CancelStyleRequest();
         _styleEntryArrangedSize = null;
-        if (DetachPresentationAdapter())
-        {
-            RequestInvalidate();
-            base.OnDetachedFromVisualTree(e);
-            return;
-        }
-        _controller.Detach();
+        DetachPresentationAdapter();
         RequestInvalidate();
         base.OnDetachedFromVisualTree(e);
     }
@@ -965,20 +732,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             RenderAdapterOverlay(context);
             if (!HasCompositionPresentationForTesting) RenderAttributionOverlay(context);
             else QueueCompositionAttributionInvalidation();
-            return;
         }
-
-        var renderAttempt = _controller.BeginUiRenderAttempt();
-        var plan = _controller.TryCreateMapFramePlan(renderAttempt);
-        if (plan is null)
-        {
-            return;
-        }
-
-        FrameDrawOwnership.Transfer(
-            plan.Operation,
-            context.Custom,
-            plan.DisposeLeases);
     }
 
     private IPointer? _doubleClickPointer;
@@ -1154,7 +908,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             ClearPendingPanCenter();
             if (!RequestAdapterCamera(requestedCenter, viewport.Camera.Zoom))
-                ApplyCamera(requestedCenter, viewport.Camera.Zoom, refreshCoverage: false);
+                ApplyCamera(requestedCenter, viewport.Camera.Zoom);
         }
         _previousPointer = current;
         e.PreventGestureRecognition();
@@ -1200,7 +954,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             && e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonReleased;
         if (!TryBeginPanInertia(e.Pointer))
         {
-            StopPointerInteraction(refreshCoverage: true, ordinaryRelease: true);
+            StopPointerInteraction(ordinaryRelease: true);
             if (isClick) FinishMapClick(press!, 4);
         }
         e.Handled = true;
@@ -1221,7 +975,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         if (_isPanning && ReferenceEquals(_activePointer, e.Pointer) && !ReferenceEquals(e.Pointer.Captured, this))
         {
-            StopPointerInteraction(refreshCoverage: false);
+            StopPointerInteraction();
         }
     }
 
@@ -1304,15 +1058,15 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         var requestedCenter = WebMercator.Unproject(newCenterWorld);
         ClearPanPreview();
-        ApplyCamera(requestedCenter, effectiveZoom, refreshCoverage: false);
+        ApplyCamera(requestedCenter, effectiveZoom);
         return true;
     }
 
     /// <summary>
-    /// Asynchronously shuts down the controller.  The control is deliberately
+    /// Asynchronously shuts down the map control.  The control is deliberately
     /// UI-thread-affine: callers must invoke this method from the Avalonia UI
     /// thread, and repeated/concurrent calls on that thread share one
-    /// controller shutdown task.
+    /// shutdown task.
     /// </summary>
     public ValueTask DisposeAsync()
     {
@@ -1323,7 +1077,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return new ValueTask(existing);
         }
 
-        StopPointerInteraction(refreshCoverage: false);
+        StopPointerInteraction();
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
         _appliedMapStyle = null;
@@ -1332,23 +1086,15 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
         NotifyPresentationControlDisposed();
 
-        var shutdown = DisposeControllerAsync();
+        var shutdown = DisposeCoreAsync();
         _disposeTask = shutdown;
         return new ValueTask(shutdown);
     }
 
-    private async Task DisposeControllerAsync()
+    private async Task DisposeCoreAsync()
     {
         try
         {
-            if (DisposeControllerObserver.Value is { } observer)
-            {
-                await observer().ConfigureAwait(false);
-            }
-            else
-            {
-                await _controller.DisposeAsync().ConfigureAwait(false);
-            }
             if (_adapterControlDisposeTask is { } adapterCleanup)
             {
                 await adapterCleanup.ConfigureAwait(false);
@@ -1356,8 +1102,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         catch (Exception exception)
         {
-            // A control is a UI lifetime boundary. Controller/coordinator
-            // cleanup faults are retained for diagnostics, but never escape
+            // A control is a UI lifetime boundary. Map cleanup faults
+            // are retained for diagnostics, but never escape
             // the public DisposeAsync completion or stop the caller-owned
             // resource cleanup that follows it.
             Interlocked.CompareExchange(ref _disposeFault, exception, null);
@@ -1542,91 +1288,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         private static string ZoomCode(double? value) => value?.ToString("G", System.Globalization.CultureInfo.InvariantCulture) ?? "?";
     }
 
-    private void OnReadyNotification(MapController.ReadyNotification notification)
-    {
-        if (Dispatcher.UIThread.CheckAccess())
-        {
-            ApplyReadyNotification(notification);
-            return;
-        }
-
-        Dispatcher.UIThread.Post(() => ApplyReadyNotification(notification));
-    }
-
-    private void OnTileVisibilityNotification(TileVisibilityNotification notification)
-    {
-        if (Dispatcher.UIThread.CheckAccess())
-        {
-            ApplyTileVisibilityNotification(notification);
-            return;
-        }
-
-        Dispatcher.UIThread.Post(() => ApplyTileVisibilityNotification(notification));
-    }
-
-    private void ApplyTileVisibilityNotification(TileVisibilityNotification notification)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        if (notification.Revision <= _appliedTileVisibilityRevision)
-        {
-            return;
-        }
-
-        if (!_controller.IsCurrentTileVisibilityNotification(notification))
-        {
-            return;
-        }
-
-        _appliedTileVisibilityRevision = notification.Revision;
-        SetAndRaise(
-            TileVisibilitySnapshotProperty,
-            ref _tileVisibilitySnapshot,
-            notification.Snapshot);
-
-        // Deliberately no invalidation here. The diagnostic reports what the map
-        // did; it does not change what the map looks like. Requesting a frame
-        // would make the report drive the rendering it is trying to observe, and
-        // each frame would publish another report.
-    }
-
-    private void ApplyReadyNotification(MapController.ReadyNotification notification)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        // Preserve the legacy no-diagnostics ready path exactly: it has no
-        // canonical admission token and should only perform the existing
-        // current-notification check plus one production invalidation.
-        if (_controller.LabelPathCollectorForTesting is null)
-        {
-            if (!_controller.IsCurrentReadyNotification(notification))
-            {
-                return;
-            }
-
-            RequestInvalidate();
-            return;
-        }
-
-        // Admission is the first production linearization point.  Only an
-        // accepted notification receives an invalidation sequence.  The
-        // interval before RequestInvalidate is intentional: retirement may
-        // win it and seal the uncommitted entry without a sequence.
-        if (!_controller.TryAcceptReadyNotification(notification, out var admission))
-        {
-            return;
-        }
-
-        ReadyAdmissionBeforeCommitObserverForTesting?.Invoke();
-        RequestInvalidate(admission?.Identity ?? notification.Invalidation, admission);
-    }
-
     private void OnCenterChanged(AvaloniaPropertyChangedEventArgs args)
     {
         EnsureUiThread();
@@ -1635,10 +1296,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        if (!NotifyAdapterCameraPropertyChanged())
-        {
-            CommitCamera();
-        }
+        NotifyAdapterCameraPropertyChanged();
     }
 
     private void OnZoomChanged(AvaloniaPropertyChangedEventArgs args)
@@ -1649,10 +1307,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        if (!NotifyAdapterCameraPropertyChanged())
-        {
-            CommitCamera();
-        }
+        NotifyAdapterCameraPropertyChanged();
     }
 
     private void OnMinimumZoomChanged(AvaloniaPropertyChangedEventArgs args)
@@ -1705,181 +1360,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        // A range transaction supersedes an interactive callback before the
-        // camera state is changed.  The coalescer may retain the physical
-        // callback, but its generation is stale and it cannot submit it.
-        _interactiveRefresh.CancelWithoutRefresh();
         ApplyCamera(Center, effectiveZoom);
     }
 
-    private void OnStyleChanged(AvaloniaPropertyChangedEventArgs args)
-    {
-        EnsureUiThread();
-        if (_disposed)
-        {
-            return;
-        }
-
-        ClaimLegacyProperty(args.GetNewValue<CompiledStyle?>());
-
-        _interactiveRefresh.CancelWithoutRefresh();
-        var style = args.GetNewValue<CompiledStyle?>();
-        if (!_runtimeBindingTransition
-            && _controller.StyleRuntimeBinding is { } binding
-            && !ReferenceEquals(binding.Context.Style, style))
-        {
-            _runtimeBindingTransition = true;
-            try
-            {
-                SetValue(StyleRuntimeBindingProperty, null);
-            }
-            finally
-            {
-                _runtimeBindingTransition = false;
-            }
-        }
-
-        if (StyleControllerDispatchForTesting?.Invoke() != false)
-        {
-            _controller.SetStyle(style);
-        }
-        UpdateSourceStyleDiagnostic();
-        RequestInvalidate();
-    }
-
-    private void OnStyleRuntimeBindingChanged(AvaloniaPropertyChangedEventArgs args)
-    {
-        EnsureUiThread();
-        if (_disposed || _runtimeBindingTransition)
-        {
-            return;
-        }
-
-        ClaimLegacyProperty(args.GetNewValue<StyleRuntimeBinding?>());
-
-        var binding = args.GetNewValue<StyleRuntimeBinding?>();
-        _interactiveRefresh.CancelWithoutRefresh();
-        _controller.SetStyleRuntimeBinding(binding);
-        if (binding is not null && !ReferenceEquals(Style, binding.Context.Style))
-        {
-            _runtimeBindingTransition = true;
-            try
-            {
-                SetValue(StyleProperty, binding.Context.Style);
-            }
-            finally
-            {
-                _runtimeBindingTransition = false;
-            }
-        }
-
-        UpdateSourceStyleDiagnostic();
-        RequestInvalidate();
-    }
-
-    private void OnSourceChanged(AvaloniaPropertyChangedEventArgs args)
-    {
-        EnsureUiThread();
-        if (_disposed)
-        {
-            return;
-        }
-
-        ClaimLegacyProperty(args.GetNewValue<IMvtTileSource?>());
-
-        _interactiveRefresh.CancelWithoutRefresh();
-        var source = args.GetNewValue<IMvtTileSource?>();
-
-        // A source controls data-zoom selection only.  It must never change
-        // the continuous camera zoom, which is owned by this control's range.
-        _controller.SetSource(source);
-
-        UpdateSourceStyleDiagnostic();
-        RequestInvalidate();
-    }
-
-    private void OnTileVisibilityDiagnosticsEnabledChanged(AvaloniaPropertyChangedEventArgs args)
-    {
-        EnsureUiThread();
-        if (_disposed)
-        {
-            return;
-        }
-
-        _controller.SetTileVisibilityDiagnosticsEnabled(
-            args.GetNewValue<bool>());
-        RequestInvalidate();
-    }
-
-    private void UpdateSourceStyleDiagnostic() =>
-        SetAndRaise(
-            SourceStyleDiagnosticProperty,
-            ref _sourceStyleDiagnostic,
-            _controller.SourceStyleDiagnostic);
-
-    private void CommitCamera(bool refreshCoverage = true, R0RequestKey? requestKey = null)
-    {
-        var oldCamera = _controller.Viewport.Camera;
-        var newCamera = CreateCamera(Center, Zoom);
-        if (oldCamera == newCamera)
-        {
-            return;
-        }
-
-        if (refreshCoverage)
-        {
-            // Programmatic camera commits supersede any interactive burst that
-            // may still have an animation-frame callback armed.
-            _interactiveRefresh.CancelWithoutRefresh();
-        }
-
-        var correlationQueue = Volatile.Read(ref _r0CorrelationCollector);
-        if (requestKey is null && correlationQueue is not null
-            && TryCreateR0RequestKey(
-                new MapCamera(Center, Zoom),
-                ToMapViewport(_controller.Viewport.Metrics),
-                out var committedRequestKey))
-        {
-            requestKey = committedRequestKey;
-        }
-
-        _controller.SetCamera(newCamera, refreshCoverage, correlationQueue, requestKey);
-        RequestInvalidate();
-        if (!refreshCoverage)
-        {
-            _interactiveRefresh.Commit(newCamera);
-        }
-
-        LegacyCameraChanged?.Invoke(
-            this,
-            new LegacyMapCameraChangedEventArgs(
-                WebMercator.Unproject(oldCamera.CenterWorld),
-                oldCamera.Zoom,
-                Center,
-                Zoom));
-    }
-
-    private void ApplyCamera(LngLat center, double zoom, bool refreshCoverage = true)
+    private void ApplyCamera(LngLat center, double zoom)
     {
         var coercedCenter = CoerceCenter(center);
         var coercedZoom = CoerceZoom(zoom);
-        var oldCamera = _presentationMode == MapPresentationMode.Unclaimed
-            ? CreateCamera(Center, Zoom)
-            : _controller.Viewport.Camera;
-        var newCamera = CreateCamera(coercedCenter, coercedZoom);
-        if (oldCamera == newCamera)
-        {
-            return;
-        }
-
-        R0RequestKey? requestKey = null;
-        if (IsR0CorrelationEnabled && TryCreateR0RequestKey(
-            new MapCamera(coercedCenter, coercedZoom),
-            ToMapViewport(_controller.Viewport.Metrics),
-            out var capturedRequestKey))
-        {
-            requestKey = capturedRequestKey;
-        }
+        if (Center == coercedCenter && Zoom == coercedZoom) return;
 
         _cameraBatch = true;
         try
@@ -1892,34 +1380,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             _cameraBatch = false;
         }
 
-        // Property callbacks are intentionally suppressed during the batch;
-        // commit side effects and event delivery happen exactly once here.
-        CommitCamera(refreshCoverage, requestKey);
-    }
-
-    private static MapViewport ToMapViewport(ViewportMetrics metrics) => new(
-        metrics.LogicalSize.Width,
-        metrics.LogicalSize.Height,
-        metrics.DeviceScale);
-
-    private void UpdateViewportMetrics(SizeD logicalSize, double deviceScale)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        var old = _controller.Viewport.Metrics;
-        var metrics = new ViewportMetrics(logicalSize, deviceScale);
-        if (old == metrics)
-        {
-            return;
-        }
-
-        _interactiveRefresh.CancelWithoutRefresh();
-        _controller.SetViewportMetrics(metrics);
         RequestInvalidate();
     }
+
+    internal ViewportMetrics? SynchronizedViewportMetricsForTesting => _synchronizedViewportMetrics;
 
     private ViewportMetrics? _synchronizedViewportMetrics;
     private MapPresentationMode _synchronizedViewportMode;
@@ -1958,7 +1422,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (_disposed) return;
         ObserveHitViewport(logicalSize, deviceScale);
         var carryTouch = OwnsCapacityResizeMetrics(logicalSize, deviceScale);
-        if (_synchronizedViewportMetrics != new ViewportMetrics(logicalSize, deviceScale))
+        var metrics = new ViewportMetrics(logicalSize, deviceScale);
+        if (_synchronizedViewportMetrics != metrics)
         {
             carryTouch = carryTouch || CarryCapacityBlockedTouchAcrossResize(logicalSize, deviceScale);
             if (!carryTouch) CancelTouch(releaseContacts: false);
@@ -1969,20 +1434,20 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             ClearWheelEarlyImage();
         }
         if (!carryTouch) ReframeCompositionMetrics(logicalSize, deviceScale);
-        if (!RequestAdapterViewport(logicalSize, deviceScale, out var delivered))
-        {
-            UpdateViewportMetrics(logicalSize, deviceScale);
-        }
-        else if (!delivered)
+        var unboundViewportChanged = _presentationMode != MapPresentationMode.AdapterLive
+            && (_synchronizedViewportMetrics ?? new ViewportMetrics(new SizeD(0, 0), 1))
+                != metrics;
+        if (RequestAdapterViewport(logicalSize, deviceScale, out var delivered) && !delivered)
         {
             // The adapter refused the size (it has not started yet). Leave it
             // unsynchronized so the next render pass sends it again.
             _synchronizedViewportMetrics = null;
             return;
         }
-        _synchronizedViewportMetrics = new ViewportMetrics(logicalSize, deviceScale);
+        _synchronizedViewportMetrics = metrics;
         _synchronizedViewportMode = _presentationMode;
         _synchronizedViewportAdapter = _presentationAdapter;
+        if (unboundViewportChanged) RequestInvalidate();
     }
 
     private double GetRenderScaling()
@@ -2077,48 +1542,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     private static CameraState CreateCamera(LngLat center, double zoom) =>
         new(WebMercator.Project(center), zoom, 0, Insets.Zero);
 
-    private void RequestInvalidate(
-        UiInvalidationTraceId? acceptedInvalidation = null,
-        UiInvalidationAdmissionToken? admission = null,
-        long? requestSequence = null,
-        bool sequenceCommitted = false)
+    private void RequestInvalidate()
     {
-        var sequence = requestSequence ?? Interlocked.Increment(ref _invalidateRequestCount);
-        if (acceptedInvalidation is { } invalidation && !sequenceCommitted)
-        {
-            _controller.RecordUiInvalidationRequest(invalidation, sequence, admission);
-        }
-
+        Interlocked.Increment(ref _invalidateRequestCount);
         InvalidateVisualObserverForTesting?.Invoke();
         InvalidateVisual();
-    }
-
-    private void OnRuntimeInvalidate(long generation)
-    {
-        if (_disposed || !_controller.IsCurrentRuntimeGeneration(generation))
-        {
-            return;
-        }
-
-        void Apply()
-        {
-            if (_disposed || !_controller.IsCurrentRuntimeGeneration(generation))
-            {
-                return;
-            }
-
-            RequestInvalidate();
-        }
-
-        if (Dispatcher.UIThread.CheckAccess())
-        {
-            Apply();
-        }
-        else
-        {
-            var callback = RuntimeInvalidatePostWrapperForTesting?.Invoke(Apply) ?? Apply;
-            Dispatcher.UIThread.Post(callback);
-        }
     }
 
     private static void EnsureUiThread()
@@ -2129,7 +1557,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    private void StopPointerInteraction(bool refreshCoverage, bool ordinaryRelease = false)
+    private void StopPointerInteraction(bool ordinaryRelease = false)
     {
         _clickPress = null;
         var resumedRelease = ordinaryRelease ? _resumedDrag : null;
@@ -2190,15 +1618,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panInputCenter = null;
         _activePointer = null;
         _previousPointer = default;
-
-        if (refreshCoverage)
-        {
-            _interactiveRefresh.Release();
-        }
-        else
-        {
-            _interactiveRefresh.CancelWithoutRefresh();
-        }
 
         if (pointer is not null && ReferenceEquals(pointer.Captured, this))
         {

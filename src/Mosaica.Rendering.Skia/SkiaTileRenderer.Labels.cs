@@ -710,7 +710,7 @@ internal sealed partial class SkiaTileRenderer
 
     /// <summary>
     /// Hosting-only diagnostic seam.  The public ILabelRenderer contract stays
-    /// unchanged; MapFrame supplies the captured frame identity so D9 is
+    /// unchanged; The hosting frame supplies the captured frame identity so D9 is
     /// emitted at the native draw sites rather than around the whole render.
     /// </summary>
     internal void DrawLabels(

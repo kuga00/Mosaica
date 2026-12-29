@@ -108,7 +108,6 @@ public sealed partial class MapControl
         _panInputCenter = null;
         _previousPointer = default;
         _panInertiaSamples.Clear();
-        _interactiveRefresh.CancelWithoutRefresh();
         ClearPendingPanCenter();
         EndResumedDrag(keepPreview: true);
         ClearPanPreview(preserveSingle: true);

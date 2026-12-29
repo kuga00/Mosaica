@@ -1480,7 +1480,7 @@ public sealed partial class D1PresentationAdapterTests
 
         private InertiaFixture(bool direct, double zoom)
         {
-            Control = new(Clock, coordinatorOptions: null, Clock);
+            Control = new(Clock, Clock);
             Control.DirectAdapterFramesForTesting = direct;
             Window = new Window { Width = 320, Height = 320, Content = Control };
             Window.Show();

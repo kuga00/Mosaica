@@ -432,8 +432,6 @@ public sealed partial class MapControl
                     InvalidateCompositionSelection(PresentationInvalidation.Input);
                 }
                 ResetWheelInput();
-                if (canCommit) _interactiveRefresh.Release();
-                else _interactiveRefresh.CancelWithoutRefresh();
                 RequestInvalidate();
             }
         }

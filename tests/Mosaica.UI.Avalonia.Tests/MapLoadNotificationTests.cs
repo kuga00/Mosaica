@@ -117,7 +117,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     [Trait("Category", "E2E")]
     [Fact]
-    public Task UnclaimedInputCanZoomBackToTheUnchangedControllerCamera() =>
+    public Task UnclaimedInputCanZoomBackToTheInitialCamera() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var map = new MapControl { Zoom = 0.25 };
@@ -125,7 +125,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
             try
             {
                 window.Show();
-                Assert.Equal(0, map.Viewport.Camera.Zoom);
+                Assert.Null(map.StyleEntryAdapterForTesting);
                 Assert.Equal(0.25, map.Zoom);
                 window.MouseWheel(new Point(200, 150), new Vector(0, -1));
                 Assert.Equal(0, map.Zoom);

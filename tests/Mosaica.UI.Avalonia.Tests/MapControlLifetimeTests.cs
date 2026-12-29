@@ -50,28 +50,4 @@ public sealed class MapControlLifetimeTests
             }
         });
 
-    [Trait("Category", "E2E")]
-    [Fact]
-    public Task ThrowingControllerShutdownIsBoundedAndRecorded() =>
-        Stage1AcceptanceTests.RunOnUiThread(async () =>
-        {
-            var previous = MapControl.DisposeControllerForTesting;
-            try
-            {
-                MapControl.DisposeControllerForTesting = static () =>
-                    Task.FromException(new InvalidOperationException("controller shutdown failed"));
-                var control = new MapControl();
-                await control.DisposeAsync();
-                Assert.NotNull(control.DisposeFaultForTesting);
-                Assert.Contains(
-                    "controller shutdown failed",
-                    control.DisposeFaultForTesting!.Message,
-                    StringComparison.Ordinal);
-                await control.DisposeAsync();
-            }
-            finally
-            {
-                MapControl.DisposeControllerForTesting = previous;
-            }
-        });
 }

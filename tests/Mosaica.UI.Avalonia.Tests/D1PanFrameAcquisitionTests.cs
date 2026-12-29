@@ -749,7 +749,7 @@ public sealed partial class D1PresentationAdapterTests
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var clock = new InertiaClock();
-            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
+            var control = new MapControl(animationFrameScheduler: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;

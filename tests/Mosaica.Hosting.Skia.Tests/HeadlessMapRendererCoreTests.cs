@@ -19,7 +19,7 @@ public sealed class HeadlessMapRendererCoreTests
     [Fact]
     public void A1_A9_E2KeepsOneWayControlReferenceAndApprovedPublicTypes()
     {
-        var assembly = typeof(MapSession).Assembly;
+        var assembly = typeof(MultiSourceMapSession).Assembly;
         Assert.False(typeof(HeadlessMapRenderer).IsVisible);
         Assert.Contains(assembly.GetReferencedAssemblies(), static name => name.Name == "Mosaica.Control");
         Assert.DoesNotContain(assembly.GetReferencedAssemblies(), static name => name.Name?.Contains("Avalonia", StringComparison.Ordinal) == true);

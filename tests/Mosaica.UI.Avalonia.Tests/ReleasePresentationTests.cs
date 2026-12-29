@@ -433,7 +433,7 @@ public sealed partial class D1PresentationAdapterTests
         private static Task Run(bool overlay, Func<Fixture, Task> test, double zoom = 1) => Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var clock = new InertiaClock();
-            var control = new MapControl(animationFrameScheduler: null, coordinatorOptions: null, timeProvider: clock);
+            var control = new MapControl(animationFrameScheduler: null, timeProvider: clock);
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             var adapter = control.CreatePresentationAdapterForTesting();

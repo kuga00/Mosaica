@@ -860,7 +860,7 @@ public sealed class MapOverlayClickTests
     public Task PressThatStopsInertiaDoesNotClick() => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
         var clock = new ClickClock();
-        var map = new MapControl(clock, coordinatorOptions: null, clock);
+        var map = new MapControl(clock, clock);
         var window = WindowFor(map);
         var model = map.Map;
         var clicks = 0;

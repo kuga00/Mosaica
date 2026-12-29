@@ -13,11 +13,6 @@ using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia;
 
-/// <summary>A draw item for one placement. The item references, but does not own, its lease.</summary>
-internal readonly record struct FrameDrawItem(
-    TilePlacement Placement,
-    PreparedTileLease<SkiaPreparedTile> Lease);
-
 /// <summary>Maps the whole captured raster into logical display coordinates.</summary>
 internal readonly record struct RetainedImageTransform(Rect Destination, double TargetZoom)
 {
@@ -518,20 +513,14 @@ internal sealed class AcceptedFrameReference : IDisposable
 }
 
 /// <summary>
-/// Immutable Avalonia custom operation. It owns one lease per canonical TileId
+/// Immutable Avalonia custom operation. It owns an accepted frame reference
 /// and serializes Render and Dispose so Avalonia may call either concurrently.
 /// </summary>
 internal sealed class FrameDrawOperation : ICustomDrawOperation
 {
     private readonly object _gate = new();
     private readonly ViewportSnapshot _viewport;
-    private readonly FrameDrawItem[] _items;
-    private readonly AvaloniaLabelFramePass? _labelPass;
-    private readonly LabelFrameItem<SkiaPreparedTile>[]? _labelItems;
-    private readonly PreparedTileLease<SkiaPreparedTile>[] _leases;
-    private readonly SkiaTileRenderer _renderer;
-    private readonly MapFrame? _mapFrame;
-    private readonly AcceptedFrameReference? _acceptedFrameReference;
+    private readonly AcceptedFrameReference _acceptedFrameReference;
     private readonly SizeD? _acceptedVisibleSize;
     private readonly SKImage? _readyImage;
     private readonly SKImage? _readyLabels;
@@ -544,108 +533,12 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     private readonly SizeD _backingSize;
     private readonly PhysicalPoint _viewportOriginPhysical;
     private bool _disposed;
-    private readonly LabelPathDiagnosticCollector? _labelPathDiagnostics = null;
     private readonly HostingFrameId? _hostingFrame = null;
     private readonly R0SubmissionCapture? _requestCorrelation;
-    private readonly UiRenderAttemptId? _renderAttempt;
-    private readonly LabelPathUiScope? _uiScope;
     private readonly FrameTraceContext? _traceContext = null;
     private readonly Action<FrameTraceRecord>? _trace = null;
     private int _executionStarted;
     private int _disposeCount;
-
-    public FrameDrawOperation(
-        ViewportSnapshot viewport,
-        IEnumerable<FrameDrawItem> items,
-        IEnumerable<PreparedTileLease<SkiaPreparedTile>> leases)
-        : this(
-            viewport,
-            items,
-            leases,
-            new SkiaTileRenderer(),
-            new SizeD(
-                Math.Max(1.0, viewport.Metrics.PhysicalSize.Width),
-                Math.Max(1.0, viewport.Metrics.PhysicalSize.Height)),
-            new PhysicalPoint(0, 0),
-            labelPass: null)
-    {
-    }
-
-    internal FrameDrawOperation(
-        ViewportSnapshot viewport,
-        IEnumerable<FrameDrawItem> items,
-        IEnumerable<PreparedTileLease<SkiaPreparedTile>> leases,
-        SkiaTileRenderer renderer,
-        SizeD backingSize,
-        PhysicalPoint viewportOriginPhysical,
-        AvaloniaLabelFramePass? labelPass = null)
-    {
-        ArgumentNullException.ThrowIfNull(viewport);
-        ArgumentNullException.ThrowIfNull(items);
-        ArgumentNullException.ThrowIfNull(leases);
-        ArgumentNullException.ThrowIfNull(renderer);
-        _viewport = viewport;
-        _items = items.ToArray();
-        _labelPass = labelPass;
-        _labelItems = labelPass is null
-            ? null
-            : _items
-                .Select(static item => new LabelFrameItem<SkiaPreparedTile>(item.Placement, item.Lease))
-                .ToArray();
-        var uniqueLeases = new List<PreparedTileLease<SkiaPreparedTile>>();
-        var seenLeases = new HashSet<PreparedTileLease<SkiaPreparedTile>>(ReferenceEqualityComparer.Instance);
-        foreach (var lease in leases)
-        {
-            if (seenLeases.Add(lease))
-            {
-                uniqueLeases.Add(lease);
-            }
-        }
-
-        _leases = uniqueLeases.ToArray();
-        _renderer = renderer;
-        _acceptedFrameReference = null;
-        _backingSize = backingSize;
-        _viewportOriginPhysical = viewportOriginPhysical;
-        Bounds = new Rect(
-            0,
-            0,
-            viewport.Metrics.LogicalSize.Width,
-            viewport.Metrics.LogicalSize.Height);
-    }
-
-    /// <summary>
-    /// Hosting-backed adapter path.  The frame is already fully resolved;
-    /// Avalonia only borrows its canvas and delegates rendering.
-    /// </summary>
-    internal FrameDrawOperation(
-        MapFrame frame,
-        UiRenderAttemptId? renderAttempt = null,
-        LabelPathUiScope? uiScope = null)
-    {
-        _mapFrame = frame ?? throw new ArgumentNullException(nameof(frame));
-        _acceptedFrameReference = null;
-        _viewport = frame.Viewport;
-        _items = Array.Empty<FrameDrawItem>();
-        _labelPass = null;
-        _labelItems = null;
-        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
-        _renderer = new SkiaTileRenderer();
-        _backingSize = new SizeD(
-            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
-            Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
-        _viewportOriginPhysical = new PhysicalPoint(0, 0);
-        _hostingFrame = frame.HostingFrame;
-        _requestCorrelation = frame.RequestCorrelationForTesting;
-        _labelPathDiagnostics = frame.LabelPathDiagnostics;
-        _renderAttempt = renderAttempt;
-        _uiScope = uiScope;
-        Bounds = new Rect(
-            0,
-            0,
-            frame.Viewport.Metrics.LogicalSize.Width,
-            frame.Viewport.Metrics.LogicalSize.Height);
-    }
 
     internal FrameDrawOperation(MultiSourceMapFrame frame)
     {
@@ -655,11 +548,6 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         _viewport = frame.Viewport;
         _hostingFrame = frame.HostingFrame;
         _requestCorrelation = frame.RequestCorrelationForTesting;
-        _items = Array.Empty<FrameDrawItem>();
-        _labelPass = null;
-        _labelItems = null;
-        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
-        _renderer = new SkiaTileRenderer();
         _backingSize = new SizeD(
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
@@ -696,11 +584,6 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         _viewport = frame.Viewport;
         _hostingFrame = frame.HostingFrame;
         _requestCorrelation = frame.RequestCorrelationForTesting;
-        _items = Array.Empty<FrameDrawItem>();
-        _labelPass = null;
-        _labelItems = null;
-        _leases = Array.Empty<PreparedTileLease<SkiaPreparedTile>>();
-        _renderer = new SkiaTileRenderer();
         _backingSize = new SizeD(
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Width),
             Math.Max(1.0, frame.Viewport.Metrics.PhysicalSize.Height));
@@ -712,17 +595,12 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
     public Rect Bounds { get; }
 
-    internal IReadOnlyList<FrameDrawItem> ItemsForTesting => _items;
-    internal AvaloniaLabelFramePass? LabelPassForTesting => _labelPass;
-    internal IReadOnlyList<LabelFrameItem<SkiaPreparedTile>>? LabelItemsForTesting => _labelItems;
-    internal IReadOnlyList<PreparedTileLease<SkiaPreparedTile>> LeasesForTesting => _leases;
-    internal bool UsesHostingMapFrameForTesting => _mapFrame is not null;
     internal int DisposeCountForTesting => Volatile.Read(ref _disposeCount);
     internal bool ExecutionStartedForTesting => Volatile.Read(ref _executionStarted) != 0;
     internal AcceptedFrameReference? AcceptedFrameReferenceForTesting => _acceptedFrameReference;
     internal RetainedImageTransform? ImageTransformForTesting => _imageTransform;
     internal AcceptedFrameLifetime? AcceptedFrameLifetimeForTesting =>
-        _acceptedFrameReference?.LifetimeForTesting;
+        _acceptedFrameReference.LifetimeForTesting;
     internal HostingFrameId? HostingFrameForTesting => _hostingFrame;
 
     internal bool TryWriteAdapterAccepted()
@@ -741,24 +619,9 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             hostingFrame);
     }
 
-    internal static Action<string>? RenderStageObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? RenderOperationObserverForTesting { get; set; }
-    internal static Action<Exception>? RenderFailureObserverForTesting { get; set; }
     internal static Action<FrameDrawOperation>? TransferBeforeCustomForTesting { get; set; }
     internal static Action<string>? CleanupDiagnosticObserverForTesting { get; set; }
-    internal static Action<IReadOnlyList<PreparedTileLease<SkiaPreparedTile>>>?
-        RenderLeaseStateObserverForTesting { get; set; }
-
-    internal static bool TestingHooksActive =>
-        RenderStageObserverForTesting is not null
-        || RenderOperationObserverForTesting is not null
-        || RenderFailureObserverForTesting is not null
-        || TransferBeforeCustomForTesting is not null
-        || CleanupDiagnosticObserverForTesting is not null
-        || RenderLeaseStateObserverForTesting is not null
-        || FeatureLookupForTesting is not null
-        || CanvasMatrixForTesting is not null;
-
     private static Func<
         global::Avalonia.Media.ImmediateDrawingContext,
         ISkiaSharpApiLeaseFeature?>? FeatureLookupObserver;
@@ -784,139 +647,44 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
         });
     }
 
-    // Both production and the feature-injection seam use the same diagnostics,
-    // exception propagation, disposed gate and idempotent UI-scope completion.
     private void RenderLocked(Func<ISkiaSharpApiLeaseFeature?> resolveFeature)
     {
-        {
-            if (_traceContext is null || _trace is null)
-            {
-                RenderUntracedLocked(resolveFeature);
-                return;
-            }
-
-            Interlocked.Exchange(ref _executionStarted, 1);
-            Trace(FrameTraceStage.RenderStart, FrameTraceReason.Started);
-            var failed = false;
-            var failureKind = FrameTraceErrorKind.None;
-            if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
-            {
-                _labelPathDiagnostics?.RecordUiRender(
-                    startedAttempt,
-                    LabelDiagnosticOutcome.ExecutionStarted,
-                    LabelDiagnosticReason.Drawn,
-                    startedFrame,
-                    detail: "Avalonia custom operation started");
-            }
-
-            try
-            {
-                if (_disposed)
-                    Trace(FrameTraceStage.Skip, FrameTraceReason.OperationDisposed);
-                RunRenderBodyLocked(() =>
-                {
-                    RenderOperationObserverForTesting?.Invoke(this);
-                    RenderWithLoadObservation(resolveFeature());
-                });
-                if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
-                {
-                    _labelPathDiagnostics?.RecordUiRender(
-                        completedAttempt,
-                        LabelDiagnosticOutcome.ExecutionCompleted,
-                        LabelDiagnosticReason.Drawn,
-                        completedFrame,
-                        detail: "Avalonia custom operation completed");
-                }
-            }
-            catch (Exception exception)
-            {
-                failed = true;
-                failureKind = FrameTraceClassification.Classify(exception);
-                Trace(FrameTraceStage.RenderException, FrameTraceReason.Failed, failureKind);
-                if (_hostingFrame is { } failedFrame && _renderAttempt is { } failedAttempt)
-                {
-                    _labelPathDiagnostics?.RecordUiRender(
-                        failedAttempt,
-                        LabelDiagnosticOutcome.ExecutionFailed,
-                        LabelDiagnosticReason.DrawException,
-                        failedFrame,
-                        detail: "Avalonia custom operation failed");
-                }
-
-                throw;
-            }
-            finally
-            {
-                // The UI scope is owned by this operation after frame
-                // submission.  Its token makes completion idempotent and
-                // guarantees active=0 on success, failure, or an early return
-                // from RenderCore (for example a missing Skia feature).
-                try
-                {
-                    _uiScope?.Complete();
-                }
-                catch (Exception cleanupException)
-                {
-                    failureKind = FrameTraceClassification.Classify(cleanupException);
-                    Trace(FrameTraceStage.RenderException, FrameTraceReason.Failed, failureKind);
-                    Trace(FrameTraceStage.RenderEnd, FrameTraceReason.Failed, failureKind);
-                    throw;
-                }
-
-                Trace(
-                    FrameTraceStage.RenderEnd,
-                    failed ? FrameTraceReason.Failed : FrameTraceReason.Completed,
-                    failureKind);
-            }
-        }
-    }
-
-    private void RenderUntracedLocked(Func<ISkiaSharpApiLeaseFeature?> resolveFeature)
-    {
         Interlocked.Exchange(ref _executionStarted, 1);
-        if (_hostingFrame is { } startedFrame && _renderAttempt is { } startedAttempt)
-        {
-            _labelPathDiagnostics?.RecordUiRender(
-                startedAttempt,
-                LabelDiagnosticOutcome.ExecutionStarted,
-                LabelDiagnosticReason.Drawn,
-                startedFrame,
-                detail: "Avalonia custom operation started");
-        }
-
-        try
+        if (_traceContext is null || _trace is null)
         {
             RunRenderBodyLocked(() =>
             {
                 RenderOperationObserverForTesting?.Invoke(this);
                 RenderWithLoadObservation(resolveFeature());
             });
-            if (_hostingFrame is { } completedFrame && _renderAttempt is { } completedAttempt)
-            {
-                _labelPathDiagnostics?.RecordUiRender(
-                    completedAttempt,
-                    LabelDiagnosticOutcome.ExecutionCompleted,
-                    LabelDiagnosticReason.Drawn,
-                    completedFrame,
-                    detail: "Avalonia custom operation completed");
-            }
+            return;
         }
-        catch
+
+        Trace(FrameTraceStage.RenderStart, FrameTraceReason.Started);
+        var failed = false;
+        var failureKind = FrameTraceErrorKind.None;
+        try
         {
-            if (_hostingFrame is { } failedFrame && _renderAttempt is { } failedAttempt)
+            if (_disposed)
+                Trace(FrameTraceStage.Skip, FrameTraceReason.OperationDisposed);
+            RunRenderBodyLocked(() =>
             {
-                _labelPathDiagnostics?.RecordUiRender(
-                    failedAttempt,
-                    LabelDiagnosticOutcome.ExecutionFailed,
-                    LabelDiagnosticReason.DrawException,
-                    failedFrame,
-                    detail: "Avalonia custom operation failed");
-            }
+                RenderOperationObserverForTesting?.Invoke(this);
+                RenderWithLoadObservation(resolveFeature());
+            });
+        }
+        catch (Exception exception)
+        {
+            failed = true;
+            failureKind = FrameTraceClassification.Classify(exception);
+            Trace(FrameTraceStage.RenderException, FrameTraceReason.Failed, failureKind);
             throw;
         }
         finally
         {
-            _uiScope?.Complete();
+            Trace(FrameTraceStage.RenderEnd,
+                failed ? FrameTraceReason.Failed : FrameTraceReason.Completed,
+                failureKind);
         }
     }
 
@@ -948,7 +716,6 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             return;
         }
 
-        var multiSourceFrame = _acceptedFrameReference?.Frame;
         if (_imageTransform is { } transform)
         {
             var drawSucceeded = false;
@@ -998,269 +765,66 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             }
             return;
         }
-        if (_mapFrame is not null || multiSourceFrame is not null)
+        if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
+        if (_acceptedFrameReference.IsWorkerImage || _acceptedVisibleSize is { } crop
+            && (crop.Width < _viewport.Metrics.LogicalSize.Width
+                || crop.Height < _viewport.Metrics.LogicalSize.Height))
         {
-            if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
-            if (multiSourceFrame is not null
-                && (_acceptedFrameReference!.IsWorkerImage || _acceptedVisibleSize is { } crop
-                    && (crop.Width < _viewport.Metrics.LogicalSize.Width
-                        || crop.Height < _viewport.Metrics.LogicalSize.Height)))
-            {
-                var visible = _acceptedVisibleSize ?? _viewport.Metrics.LogicalSize;
-                using var apiLease = feature.Lease();
-                var dx = (_viewport.Metrics.LogicalSize.Width - visible.Width) / 2;
-                var dy = (_viewport.Metrics.LogicalSize.Height - visible.Height) / 2;
-                var canvas = apiLease.SkCanvas;
-                var checkpoint = canvas.Save();
-                try
-                {
-                    canvas.ClipRect(SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
-                    _acceptedFrameReference!.DrawBuffered(canvas,
-                        SKRect.Create(
-                            (float)(dx * _viewport.Metrics.DeviceScale),
-                            (float)(dy * _viewport.Metrics.DeviceScale),
-                            (float)(visible.Width * _viewport.Metrics.DeviceScale),
-                            (float)(visible.Height * _viewport.Metrics.DeviceScale)),
-                        SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
-                }
-                finally
-                {
-                    canvas.RestoreToCount(checkpoint);
-                }
-                LoadTicket?.Drawn();
-                FinalInertiaFrameDrawn?.Invoke();
-                return;
-            }
-            IDisposable? mapApiLeaseForCleanup = null;
-            SkiaRenderSurface? mapSurfaceForCleanup = null;
-            ExceptionDispatchInfo? mapPrimary = null;
+            var visible = _acceptedVisibleSize ?? _viewport.Metrics.LogicalSize;
+            using var apiLease = feature.Lease();
+            var dx = (_viewport.Metrics.LogicalSize.Width - visible.Width) / 2;
+            var dy = (_viewport.Metrics.LogicalSize.Height - visible.Height) / 2;
+            var canvas = apiLease.SkCanvas;
+            var checkpoint = canvas.Save();
             try
             {
-                var apiLease = feature.Lease();
-                mapApiLeaseForCleanup = apiLease;
-                var surface = SkiaRenderSurface.Borrow(
-                    apiLease.SkCanvas,
-                    _backingSize,
-                    _viewportOriginPhysical,
-                    canvasHasDeviceScale: true);
-                mapSurfaceForCleanup = surface;
-                if (multiSourceFrame is not null)
-                {
-                    _acceptedFrameReference!.Render(surface);
-                }
-                else
-                {
-                    _mapFrame!.Render(surface);
-                }
-            }
-            catch (Exception exception)
-            {
-                mapPrimary = ExceptionDispatchInfo.Capture(exception);
+                canvas.ClipRect(SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
+                _acceptedFrameReference.DrawBuffered(canvas,
+                    SKRect.Create(
+                        (float)(dx * _viewport.Metrics.DeviceScale),
+                        (float)(dy * _viewport.Metrics.DeviceScale),
+                        (float)(visible.Width * _viewport.Metrics.DeviceScale),
+                        (float)(visible.Height * _viewport.Metrics.DeviceScale)),
+                    SKRect.Create(0, 0, (float)visible.Width, (float)visible.Height));
             }
             finally
             {
-                try { mapSurfaceForCleanup?.Dispose(); }
-                catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
-                try { mapApiLeaseForCleanup?.Dispose(); }
-                catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
+                canvas.RestoreToCount(checkpoint);
             }
-
-            mapPrimary?.Throw();
             LoadTicket?.Drawn();
             FinalInertiaFrameDrawn?.Invoke();
             return;
         }
-
-        ResolvedLabelFramePlan<SkiaPreparedTile>? labelPlan = null;
-        IDisposable? apiLeaseForCleanup = null;
-        SkiaRenderSurface? surfaceForCleanup = null;
-        SkiaRenderFrame? frameForCleanup = null;
-        ExceptionDispatchInfo? primary = null;
-        ExceptionDispatchInfo? cleanupFailure = null;
-        ExceptionDispatchInfo? fatalCleanup = null;
+        IDisposable? mapApiLeaseForCleanup = null;
+        SkiaRenderSurface? mapSurfaceForCleanup = null;
+        ExceptionDispatchInfo? mapPrimary = null;
         try
         {
-            if (_labelPass is not null)
-            {
-                RenderStageObserverForTesting?.Invoke("PrepareFrame");
-                labelPlan = _labelPass.Planner.PrepareFrame(
-                    _labelItems!,
-                    _viewport,
-                    CancellationToken.None);
-            }
-
-            RenderStageObserverForTesting?.Invoke("FeatureLease");
             var apiLease = feature.Lease();
-            apiLeaseForCleanup = apiLease;
-            CanvasMatrixForTesting?.Invoke(
-                apiLease.SkCanvas.TotalMatrix,
-                apiLease.SkCanvas.DeviceClipBounds,
-                false);
-            RenderStageObserverForTesting?.Invoke("SurfaceBorrow");
+            mapApiLeaseForCleanup = apiLease;
             var surface = SkiaRenderSurface.Borrow(
                 apiLease.SkCanvas,
                 _backingSize,
                 _viewportOriginPhysical,
                 canvasHasDeviceScale: true);
-            surfaceForCleanup = surface;
-            var frame = _renderer.BeginFrame(surface, _viewport);
-            frameForCleanup = frame;
-            RenderStageObserverForTesting?.Invoke("BeginFrame");
-            CanvasMatrixForTesting?.Invoke(
-                apiLease.SkCanvas.TotalMatrix,
-                apiLease.SkCanvas.DeviceClipBounds,
-                true);
-            if (!frame.IsNoOp)
-            {
-                if (tracing) Trace(FrameTraceStage.Draw, FrameTraceReason.Drawn);
-                foreach (var item in _items)
-                {
-                    RenderStageObserverForTesting?.Invoke("DrawTile");
-                    _renderer.DrawTile(frame, item.Lease, item.Placement);
-                }
-
-                if (_labelPass is not null)
-                {
-                    RenderStageObserverForTesting?.Invoke("DrawLabels");
-                    _labelPass.Renderer.DrawLabels(frame, labelPlan!);
-                }
-            }
-            else
-            {
-                if (tracing) Trace(FrameTraceStage.Skip, FrameTraceReason.NoDrawWork);
-            }
+            mapSurfaceForCleanup = surface;
+            _acceptedFrameReference.Render(surface);
         }
         catch (Exception exception)
         {
-            primary = ExceptionDispatchInfo.Capture(exception);
+            mapPrimary = ExceptionDispatchInfo.Capture(exception);
         }
         finally
         {
-            if (frameForCleanup is not null)
-            {
-                try
-                {
-                    frameForCleanup.Dispose();
-                }
-                catch (Exception cleanup)
-                {
-                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
-                }
-            }
-
-            if (surfaceForCleanup is not null)
-            {
-                try
-                {
-                    surfaceForCleanup.Dispose();
-                }
-                catch (Exception cleanup)
-                {
-                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
-                }
-            }
-
-            if (apiLeaseForCleanup is not null)
-            {
-                try
-                {
-                    apiLeaseForCleanup.Dispose();
-                }
-                catch (Exception cleanup)
-                {
-                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
-                }
-            }
-
-            if (labelPlan is not null)
-            {
-                try
-                {
-                    RenderStageObserverForTesting?.Invoke("PlanDispose");
-                }
-                catch (Exception observerFailure)
-                {
-                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, observerFailure);
-                }
-
-                try
-                {
-                    labelPlan.Dispose();
-                }
-                catch (Exception cleanup)
-                {
-                    CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, cleanup);
-                }
-            }
+            try { mapSurfaceForCleanup?.Dispose(); }
+            catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
+            try { mapApiLeaseForCleanup?.Dispose(); }
+            catch (Exception exception) { mapPrimary ??= ExceptionDispatchInfo.Capture(exception); }
         }
 
-        if (fatalCleanup is not null)
-        {
-            InvokeRenderFailureObserverNoThrow(fatalCleanup.SourceException);
-            fatalCleanup.Throw();
-        }
-
-        try
-        {
-            RenderLeaseStateObserverForTesting?.Invoke(_leases);
-        }
-        catch (Exception observerFailure)
-        {
-            CaptureCleanupFailure(ref cleanupFailure, ref fatalCleanup, observerFailure);
-        }
-
-        if (fatalCleanup is not null)
-        {
-            InvokeRenderFailureObserverNoThrow(fatalCleanup.SourceException);
-            fatalCleanup.Throw();
-        }
-
-        if (primary is not null)
-        {
-            if (cleanupFailure is not null)
-            {
-                ReportCleanupFailureNoThrow(
-                    "Render resource cleanup failed after render failure",
-                    cleanupFailure.SourceException);
-            }
-
-            InvokeRenderFailureObserverNoThrow(primary.SourceException);
-            primary.Throw();
-        }
-
-        if (cleanupFailure is not null)
-        {
-            InvokeRenderFailureObserverNoThrow(cleanupFailure.SourceException);
-            cleanupFailure.Throw();
-        }
-    }
-
-    private static void CaptureCleanupFailure(
-        ref ExceptionDispatchInfo? firstNonFatal,
-        ref ExceptionDispatchInfo? firstFatal,
-        Exception exception)
-    {
-        if (IsProcessFatal(exception))
-        {
-            firstFatal ??= ExceptionDispatchInfo.Capture(exception);
-        }
-        else
-        {
-            firstNonFatal ??= ExceptionDispatchInfo.Capture(exception);
-        }
-    }
-
-    private static void InvokeRenderFailureObserverNoThrow(Exception exception)
-    {
-        try
-        {
-            RenderFailureObserverForTesting?.Invoke(exception);
-        }
-        catch
-        {
-            // Failure observers are diagnostics and cannot replace the
-            // render or cleanup exception that is being delivered.
-        }
+        mapPrimary?.Throw();
+        LoadTicket?.Drawn();
+        FinalInertiaFrameDrawn?.Invoke();
     }
 
     /// <summary>
@@ -1299,13 +863,6 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
     internal Action? BeforeRenderForTesting { get; set; }
     internal FrameTraceContext? FrameTraceContextForTesting => _traceContext;
 
-    /// <summary>
-    /// Test-only observation of the leased canvas matrix and device clip immediately before
-    /// borrowing it and immediately after <see cref="SkiaTileRenderer.BeginFrame"/>.
-    /// The boolean argument is <see langword="true"/> for the latter observation.
-    /// </summary>
-    internal static Action<SKMatrix, SKRectI, bool>? CanvasMatrixForTesting { get; set; }
-
     /// <summary>Test-only notification emitted before Dispose waits on _gate.</summary>
     internal Action? BeforeDisposeLockForTesting { get; set; }
     internal Action? AfterDisposeLockForTesting { get; set; }
@@ -1323,48 +880,14 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
 
             _disposed = true;
             Interlocked.Increment(ref _disposeCount);
-            if (Volatile.Read(ref _executionStarted) == 0
-                && _hostingFrame is { } disposedFrame
-                && _renderAttempt is { } disposedAttempt)
-            {
-                _labelPathDiagnostics?.RecordUiRender(
-                    disposedAttempt,
-                    LabelDiagnosticOutcome.DisposedBeforeExecution,
-                    LabelDiagnosticReason.NoRenderBeforeRetire,
-                    disposedFrame,
-                    detail: "Avalonia custom operation disposed before execution");
-            }
-            if (Volatile.Read(ref _executionStarted) == 0)
-            {
-                _uiScope?.Abort();
-            }
             try
             {
-                _mapFrame?.Dispose();
-                _acceptedFrameReference?.Dispose();
+                _acceptedFrameReference.Dispose();
             }
             catch (Exception exception) when (!IsProcessFatal(exception))
             {
-                ReportCleanupFailureNoThrow("MapFrame disposal failed", exception);
+                ReportCleanupFailureNoThrow("Accepted frame disposal failed", exception);
             }
-            ExceptionDispatchInfo? fatal = null;
-            foreach (var lease in _leases)
-            {
-                try
-                {
-                    lease.Dispose();
-                }
-                catch (Exception exception) when (!IsProcessFatal(exception))
-                {
-                    ReportCleanupFailureNoThrow("Prepared tile lease disposal failed", exception);
-                }
-                catch (Exception exception)
-                {
-                    fatal ??= ExceptionDispatchInfo.Capture(exception);
-                }
-            }
-
-            fatal?.Throw();
         }
     }
 
@@ -1428,224 +951,6 @@ internal sealed class FrameDrawOperation : ICustomDrawOperation
             // Formatting/diagnostic code is strictly best effort.
         }
     }
-}
-
-/// <summary>
-/// Shared grouping/ownership path used by MapController and deterministic
-/// failure-injection tests. A canonical tile is acquired at most once per
-/// operation; every ready placement then references that one lease.
-/// </summary>
-internal static class FrameDrawPlanBuilder
-{
-    internal static FrameDrawPlan? Build(
-        ViewportSnapshot viewport,
-        IReadOnlyList<TilePlacement> placements,
-        Func<TileId, TileAcquireResult<SkiaPreparedTile>> tryAcquire,
-        SkiaTileRenderer renderer,
-        SizeD backingSize,
-        PhysicalPoint viewportOriginPhysical,
-        FrameDrawPlanBuildHooks? hooks = null,
-        AvaloniaLabelFramePass? labelPass = null)
-    {
-        ArgumentNullException.ThrowIfNull(viewport);
-        ArgumentNullException.ThrowIfNull(placements);
-        ArgumentNullException.ThrowIfNull(tryAcquire);
-        ArgumentNullException.ThrowIfNull(renderer);
-
-        var byTile = new Dictionary<TileId, PreparedTileLease<SkiaPreparedTile>>();
-        List<TileVisibilityFrameObservation>? frameObservations =
-            hooks?.ObserveFrame is not null ? new List<TileVisibilityFrameObservation>() : null;
-        FrameDrawOperation? operation = null;
-        try
-        {
-            var items = new List<FrameDrawItem>();
-            var groups = hooks?.GroupPlacements is { } groupFactory
-                ? groupFactory(placements)
-                : placements.GroupBy(static placement => placement.Tile);
-            foreach (var group in groups)
-            {
-                var result = tryAcquire(group.Key);
-                if (frameObservations is not null)
-                {
-                    foreach (var placement in group)
-                    {
-                        frameObservations.Add(new TileVisibilityFrameObservation(
-                            placement,
-                            result.Outcome,
-                            result.IsReady && result.Lease is not null));
-                    }
-                }
-
-                if (!result.IsReady || result.Lease is null)
-                {
-                    continue;
-                }
-
-                var lease = result.Lease;
-                try
-                {
-                    hooks?.BeforeDictionaryAdd?.Invoke(group.Key, lease);
-                    byTile.Add(group.Key, lease);
-                }
-                catch
-                {
-                    lease.Dispose();
-                    throw;
-                }
-
-                foreach (var placement in group)
-                {
-                    items.Add(new FrameDrawItem(placement, lease));
-                }
-            }
-
-            hooks?.ObserveFrame?.Invoke(frameObservations!);
-
-            if (items.Count == 0)
-            {
-                return null;
-            }
-
-            operation = hooks?.CreateOperation is { } operationFactory
-                ? operationFactory(
-                    viewport,
-                    items,
-                    byTile.Values,
-                    renderer,
-                    backingSize,
-                    viewportOriginPhysical)
-                : new FrameDrawOperation(
-                    viewport,
-                    items,
-                    byTile.Values,
-                    renderer,
-                    backingSize,
-                    viewportOriginPhysical,
-                    labelPass);
-            return new FrameDrawPlan(operation, byTile.Values);
-        }
-        catch
-        {
-            if (operation is not null)
-            {
-                operation.Dispose();
-            }
-            else
-            {
-                foreach (var lease in byTile.Values)
-                {
-                    lease.Dispose();
-                }
-            }
-
-            throw;
-        }
-    }
-}
-
-/// <summary>
-/// Internal Avalonia adapter for the S6c-3 frame label pass. It owns exactly
-/// one planner/renderer pair for one runtime generation and is intentionally
-/// replaced by the real Skia label renderer in S6d.
-/// </summary>
-internal sealed class AvaloniaLabelFramePass
-{
-    internal AvaloniaLabelFramePass(
-        ILabelFramePlanner<SkiaPreparedTile> planner,
-        ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame> renderer)
-    {
-        Planner = planner ?? throw new ArgumentNullException(nameof(planner));
-        Renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
-    }
-
-    internal ILabelFramePlanner<SkiaPreparedTile> Planner { get; }
-    internal ILabelRenderer<SkiaPreparedTile, SkiaRenderFrame> Renderer { get; }
-
-    internal static AvaloniaLabelFramePass Create(
-        SymbolPreparationRuntime runtime,
-        SkiaTileRenderer renderer)
-    {
-        ArgumentNullException.ThrowIfNull(runtime);
-        ArgumentNullException.ThrowIfNull(renderer);
-        return new AvaloniaLabelFramePass(
-            new PointTextLabelFramePlanner<SkiaPreparedTile>(
-                new PointLabelCandidatePlanner(runtime),
-                static tile => tile.IsDisposed ? null : tile.PreparedSymbols),
-            renderer);
-    }
-}
-
-/// <summary>
-/// Compatibility-only rendering seam for deterministic Avalonia tests.  The
-/// controller delegates this obsolete plan builder to keep production
-/// ownership in <see cref="MapSession"/> while the old operation tests retain
-/// their injected failure points.
-/// </summary>
-internal sealed class MapControllerFrameAdapter
-{
-    private readonly SkiaTileRenderer _renderer;
-
-    internal MapControllerFrameAdapter(SkiaTileRenderer renderer) =>
-        _renderer = renderer ?? throw new ArgumentNullException(nameof(renderer));
-
-    internal SymbolPreparationRuntime? Runtime { get; private set; }
-    internal AvaloniaLabelFramePass? LabelPass { get; private set; }
-
-    internal Task? RuntimeOwnerCompletion => Runtime?.ExternalRetirementCompletion;
-
-    internal void SetRuntime(
-        SymbolPreparationRuntime? runtime,
-        Func<SymbolPreparationRuntime, AvaloniaLabelFramePass>? labelFactory)
-    {
-        Runtime = runtime;
-        LabelPass = runtime is null
-            ? null
-            : labelFactory?.Invoke(runtime) ?? AvaloniaLabelFramePass.Create(runtime, _renderer);
-    }
-
-    internal void ClearRuntime()
-    {
-        Runtime = null;
-        LabelPass = null;
-    }
-
-    internal FrameDrawPlan? BuildLegacyPlan(
-        ViewportSnapshot viewport,
-        IReadOnlyList<TilePlacement> placements,
-        Func<TileId, TileAcquireResult<SkiaPreparedTile>> tryAcquire,
-        SizeD backingSize,
-        PhysicalPoint viewportOriginPhysical,
-        FrameDrawPlanBuildHooks? hooks)
-    {
-        return FrameDrawPlanBuilder.Build(
-            viewport,
-            placements,
-            tryAcquire,
-            _renderer,
-            backingSize,
-            viewportOriginPhysical,
-            hooks,
-            LabelPass);
-    }
-}
-
-/// <summary>Deterministic failure-injection points for ownership tests.</summary>
-internal sealed class FrameDrawPlanBuildHooks
-{
-    internal Func<IReadOnlyList<TilePlacement>, IEnumerable<IGrouping<TileId, TilePlacement>>>? GroupPlacements { get; init; }
-
-    internal Action<TileId, PreparedTileLease<SkiaPreparedTile>>? BeforeDictionaryAdd { get; init; }
-
-    internal Action<IReadOnlyList<TileVisibilityFrameObservation>>? ObserveFrame { get; init; }
-
-    internal Func<
-        ViewportSnapshot,
-        IEnumerable<FrameDrawItem>,
-        IEnumerable<PreparedTileLease<SkiaPreparedTile>>,
-        SkiaTileRenderer,
-        SizeD,
-        PhysicalPoint,
-        FrameDrawOperation>? CreateOperation { get; init; }
 }
 
 /// <summary>

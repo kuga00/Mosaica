@@ -68,61 +68,11 @@ public sealed class BackgroundFrameRenderingTests
         }
     }
 
-    [Fact]
-    public async Task SessionZoomChangeUpdatesBackgroundButDoesNotMutateOldFrame()
-    {
-        var style = StyleCompiler.Compile("""
-            {"version":8,"sources":{},"layers":[{"id":"bg","type":"background",
-            "paint":{"background-color":{"stops":[[0,"#ff0000"],[2,"#0000ff"]]}}}]}
-            """);
-        await using var session = new MapSession(Viewport(0));
-        session.SetStyle(style); session.Start();
-        using var old = session.TryAcquireFrame(); Assert.NotNull(old);
-        session.SetCamera(Viewport(2).Camera);
-        using var current = session.TryAcquireFrame(); Assert.NotNull(current);
-        Assert.True(current!.SubmissionRevision > old!.SubmissionRevision);
-        foreach (var (frame, color) in new[] { (old, SKColors.Red), (current, SKColors.Blue) })
-        {
-            using var surface = SkiaRenderSurface.CreateOwned(frame.Viewport.Metrics);
-            surface.Canvas.Clear(SKColors.Transparent); frame.Render(surface);
-            using var image = surface.OwnedSurface!.Snapshot(); using var bitmap = SKBitmap.FromImage(image);
-            Assert.Equal(color, bitmap.GetPixel(16, 16));
-        }
-    }
-
     private sealed class OverzoomSource : IMvtTileSource
     {
         public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
         public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken) =>
             new(MvtFetchResult.FromData(tile, [1]));
-    }
-
-    [Trait("Category", "E2E")]
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SingleSessionRetiresBackgroundFrameSupersededDuringConstruction(bool throwDuringConstruction)
-    {
-        var context = Context();
-        await using var session = new MapSession(Viewport());
-        session.SetRuntimeBinding(new StyleRuntimeBinding(context, new UnusedResolver()));
-        session.Start();
-        var runtime = Assert.IsType<SymbolPreparationRuntime>(((IMapSessionDiagnosticsBridge)session).RuntimeObject);
-        var previous = MapFrame.ConstructorObserverForTesting;
-        MapFrame.ConstructorObserverForTesting = () =>
-        {
-            session.SetStyle(Context("#0000ff").Style);
-            if (throwDuringConstruction) throw new InvalidOperationException("constructor injection");
-        };
-        try
-        {
-            if (throwDuringConstruction) Assert.Throws<InvalidOperationException>(() => session.TryAcquireFrame());
-            else Assert.Null(session.TryAcquireFrame());
-        }
-        finally { MapFrame.ConstructorObserverForTesting = previous; }
-        await runtime.ExternalRetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        using var current = session.TryAcquireFrame();
-        Assert.NotNull(current);
     }
 
     [Trait("Category", "E2E")]
@@ -266,37 +216,6 @@ public sealed class BackgroundFrameRenderingTests
         {"version":8,"sources":{},"glyphs":"unused/{fontstack}/{range}.pbf","sprite":"unused",
         "layers":[{"id":"bg","type":"background","paint":{"background-color":"COLOR"}}]}
         """.Replace("COLOR", color)), new StyleBaseLocation("base"));
-
-    [Trait("Category", "E2E")]
-    [Fact]
-    public async Task SingleSessionBackgroundWithoutSourceSurvivesStyleChangeAndStop()
-    {
-        await using var session = new MapSession(Viewport());
-        var notification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        session.FrameInvalidated += (_, _) => notification.TrySetResult();
-        session.SetStyle(Context().Style);
-        session.Start();
-        await notification.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        using var old = session.TryAcquireFrame();
-        Assert.NotNull(old);
-        session.SetStyle(Context("#0000ff").Style);
-        using var current = session.TryAcquireFrame();
-        Assert.NotNull(current);
-        session.Stop();
-        Assert.Null(session.TryAcquireFrame());
-        using var oldSurface = SkiaRenderSurface.CreateOwned(Viewport().Metrics);
-        oldSurface.Canvas.Clear(SKColors.Transparent);
-        old!.Render(oldSurface);
-        using var oldImage = oldSurface.OwnedSurface!.Snapshot();
-        using var oldPixels = SKBitmap.FromImage(oldImage);
-        Assert.Equal(new SKColor(255, 0, 0, 128), oldPixels.GetPixel(16, 16));
-        using var newSurface = SkiaRenderSurface.CreateOwned(Viewport().Metrics);
-        newSurface.Canvas.Clear(SKColors.Transparent);
-        current!.Render(newSurface);
-        using var newImage = newSurface.OwnedSurface!.Snapshot();
-        using var newPixels = SKBitmap.FromImage(newImage);
-        Assert.Equal(SKColors.Blue, newPixels.GetPixel(16, 16));
-    }
 
     [Theory]
     [InlineData(false)]

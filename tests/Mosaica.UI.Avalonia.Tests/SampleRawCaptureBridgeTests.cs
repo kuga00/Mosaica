@@ -26,43 +26,6 @@ public sealed class SampleRawCaptureBridgeTests
             R0InternalEventKind.SkiaDrawCompleted, 100, key, 3, 5, 8, frame, timing));
     }
 
-    [Trait("Category", "E2E")]
-    [Fact]
-    public Task SampleBridgeIsOptInAndProducesOnlyScalarEvents() =>
-        Stage1AcceptanceTests.RunOnUiThread(async () =>
-        {
-            var control = new MapControl();
-            var captured = new TaskCompletionSource<SampleRawEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-            Assert.Null(control.R0CorrelationCollectorForTesting);
-            Assert.False(control.IsR0CorrelationEnabled);
-
-            SampleRawCaptureHandle? handle = null;
-            try
-            {
-                handle = control.EnableSampleRawCapture(
-                    value => captured.TrySetResult(value),
-                    capacity: 8,
-                    drainTimeout: TimeSpan.FromSeconds(1));
-                Assert.True(control.IsR0CorrelationEnabled);
-                Assert.IsType<R0CorrelationCollector>(control.R0CorrelationCollectorForTesting);
-
-                control.SetCamera(new LngLat(12, 34), 5);
-                var sampleEvent = await captured.Task.WaitAsync(TimeSpan.FromSeconds(2));
-                Assert.Equal(nameof(R0InternalEventKind.CameraCommitted), sampleEvent.Kind);
-                Assert.Equal(1, sampleEvent.RequestSequence);
-            }
-            finally
-            {
-                await control.DisposeAsync();
-            }
-
-            Assert.NotNull(handle);
-            await handle!.ReaderCompletion.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.Null(handle.Ledger.FirstSinkExceptionType);
-            Assert.Null(handle.Ledger.ReaderExceptionType);
-            Assert.False(handle.Ledger.DrainTimedOut);
-        });
-
     [Fact]
     public void ScalarBridgePreservesRequestAndFrameIdentityWithoutHostingPayload()
     {

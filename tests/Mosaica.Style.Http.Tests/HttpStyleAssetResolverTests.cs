@@ -3,12 +3,17 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Media.Imaging;
+using Avalonia.Skia;
+using Mosaica.Control;
 using Mosaica.Core.Sources;
-using Mosaica.Rendering;
+using Mosaica.Hosting.Skia;
 using Mosaica.Style;
 using Mosaica.Style.Http;
 using Mosaica.UI.Avalonia;
+using SkiaSharp;
 
 [assembly: AvaloniaTestApplication(typeof(Mosaica.Style.Http.Tests.HttpStyleAssetResolverTests.TestApplication))]
 
@@ -738,14 +743,47 @@ public sealed class HttpStyleAssetResolverTests
         await HeadlessUnitTestSession.GetOrStartForAssembly(typeof(TestApplication).Assembly)
             .Dispatch<bool>(async () =>
             {
-                var handler = new RecordingHandler(_ => Response(HttpStatusCode.OK, [1]));
+                // One point at the center of the z0 tile and a 2×2 glyph with three pixels of padding.
+                byte[] tile = [26, 19, 120, 2, 10, 1, 118, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32];
+                byte[] glyph = [10, 84, 10, 4, 84, 101, 115, 116, 26, 76, 8, 65, 18, 64,
+                    .. Enumerable.Repeat((byte)255, 64), 24, 2, 32, 2, 48, 2, 56, 2];
+                const string glyphUri = "https://host/glyphs/Test/0-255.pbf";
+                var handler = new RecordingHandler(request => request.RequestUri!.AbsoluteUri switch
+                {
+                    "https://host/tiles/0/0/0" => Response(HttpStatusCode.OK, tile),
+                    glyphUri => Response(HttpStatusCode.OK, glyph),
+                    _ => Response(HttpStatusCode.NotFound, []),
+                });
                 using var client = new HttpClient(handler);
-                var context = LoadStyle("https://host/{fontstack}/{range}");
-                var resolver = new HttpStyleAssetResolver(client);
-                var binding = new StyleRuntimeBinding(context, resolver);
-                var control = new MapControl { StyleRuntimeBinding = binding };
-                Assert.Same(binding, control.StyleRuntimeBinding);
-                return true;
+                await using var control = new MapControl { AttributionDisplayMode = AttributionDisplayMode.HostProvided };
+                var window = new Window { Width = 96, Height = 96, Content = control };
+                try
+                {
+                    window.Show();
+                    control.SetMapStyle(MapStyle.Parse("""
+                        {"version":8,"glyphs":"https://host/glyphs/{fontstack}/{range}.pbf",
+                         "sources":{"points":{"type":"vector","tiles":["https://host/tiles/{z}/{x}/{y}"]}},
+                         "layers":[{"id":"label","type":"symbol","source":"points","source-layer":"v",
+                           "layout":{"text-field":"A","text-font":["Test"],"text-size":32},
+                           "paint":{"text-color":"#00cc00"}}]}
+                        """, options: new() { HttpClient = client }));
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    while (control.Map.LoadState != MapLoadState.Loaded)
+                    {
+                        using var frame = window.CaptureRenderedFrame();
+                        await Task.Delay(10, timeout.Token);
+                    }
+                    Assert.Contains(new Uri(glyphUri), handler.RequestUris);
+                    using var drawn = window.CaptureRenderedFrame();
+                    Assert.NotNull(drawn);
+                    using var png = new MemoryStream();
+                    drawn.Save(png, PngBitmapEncoderOptions.Default);
+                    png.Position = 0;
+                    using var pixels = SKBitmap.Decode(png);
+                    Assert.Contains(pixels.Pixels, pixel => pixel.Green > pixel.Red + 100 && pixel.Green > pixel.Blue + 100);
+                    return true;
+                }
+                finally { window.Close(); }
             }, CancellationToken.None);
     }
 
@@ -769,7 +807,7 @@ public sealed class HttpStyleAssetResolverTests
     public sealed class TestApplication : Application
     {
         public static AppBuilder BuildAvaloniaApp() =>
-            AppBuilder.Configure<TestApplication>().UseHeadless(new AvaloniaHeadlessPlatformOptions
+            AppBuilder.Configure<TestApplication>().UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions
             {
                 UseHeadlessDrawing = false,
             });

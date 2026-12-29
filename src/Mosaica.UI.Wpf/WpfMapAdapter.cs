@@ -11,7 +11,7 @@ using MapFrameInvalidatedEventArgs = Mosaica.Control.MapFrameInvalidatedEventArg
 
 namespace Mosaica.UI.Wpf;
 
-internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInputAdapter
+internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInputAdapter, IMapTouchCameraInputAdapter
 {
     private readonly WpfMap _view;
     private readonly Dispatcher _dispatcher;
@@ -52,6 +52,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     public event EventHandler<MapCameraRequestedEventArgs>? CameraRequested;
     public event EventHandler<MapViewportRequestedEventArgs>? ViewportRequested;
     public MapWheelStepInput WheelStepInput { get; } = new();
+    public MapTouchCameraInput TouchCameraInput { get; } = new();
     internal bool IsDrawing => Volatile.Read(ref _drawing) != 0;
 
     internal void RequestCamera(MapCamera camera) =>
@@ -62,6 +63,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     internal WheelStepResult? SubmitWheel(WheelStepRequest request) =>
         WheelStepInput.Submit(++_inputSequence, request);
+
+    internal TouchCameraResult? SubmitTouch(TouchCameraRequest request) =>
+        TouchCameraInput.Submit(++_inputSequence, request);
 
     public async ValueTask ApplyAsync(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
@@ -75,7 +79,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         // Only the dispatcher changes the session. Retiring branches must wait for capture.
-        _panDeferred = _view.IsPanning && CanMoveOnly(viewport, content);
+        _panDeferred = _view.IsPanning && !_view.IsTouchSuppressed && CanMoveOnly(viewport, content);
         if (!_acquiring && !_panDeferred) Configure(snapshot, content);
         _applied = snapshot;
         _applyPending = _acquiring && !_panDeferred;

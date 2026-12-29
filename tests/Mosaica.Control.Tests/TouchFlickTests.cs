@@ -8,7 +8,7 @@ public sealed class TouchFlickTests
     public void SwipeGlidesFromTheFirstFrameAndEndsAtTheExactDisplacement()
     {
         var (flick, motion, anchor) = SampleSwipe();
-        flick.StartGlide(motion, anchor, isTap: false, hasStartedDrag: true, hasWork: true, displayChanged: false);
+        flick.StartGlide(motion, anchor, hasDoubleTapZoom: false, hasStartedDrag: true, hasWork: true, displayChanged: false);
 
         var origin = TimeSpan.FromSeconds(1);
         var first = flick.Advance(origin)!.Value;
@@ -75,7 +75,7 @@ public sealed class TouchFlickTests
     {
         var (flick, motion, anchor) = SampleSwipe(dx: 2, dy: 0);
         Assert.InRange(motion.Displacement.X, 0.5, 3.99);
-        flick.StartGlide(motion, anchor, isTap: false, hasStartedDrag: true, hasWork: true, displayChanged: true);
+        flick.StartGlide(motion, anchor, hasDoubleTapZoom: false, hasStartedDrag: true, hasWork: true, displayChanged: true);
 
         Assert.Null(flick.Advance(TimeSpan.FromSeconds(1)));
     }
@@ -98,7 +98,7 @@ public sealed class TouchFlickTests
     public void CancellingAnActiveGlidePreventsAnyMoreSteps(bool clear)
     {
         var (flick, motion, anchor) = SampleSwipe();
-        flick.StartGlide(motion, anchor, isTap: false, hasStartedDrag: true, hasWork: true, displayChanged: false);
+        flick.StartGlide(motion, anchor, hasDoubleTapZoom: false, hasStartedDrag: true, hasWork: true, displayChanged: false);
         Assert.NotNull(flick.Advance(TimeSpan.Zero));
         Assert.NotNull(flick.Advance(TimeSpan.FromMilliseconds(30)));
         if (clear) flick.Clear();

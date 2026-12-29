@@ -27,6 +27,7 @@ internal static class Program
         }
 
         var evidence = args is ["--evidence", var folder] ? folder : null;
+        var touchCase = args is ["--touch-check", var scenario] ? scenario : null;
 #if WINDOWS_PROBE
         if (args is ["--check", ..]) return ScreenCheck.Suite(args);
         using var check = args is ["--case", var path, var test] ? new ScreenCheck(path, test) : null;
@@ -44,8 +45,8 @@ internal static class Program
             Left = 40,
             Top = 40,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            WindowStyle = evidence is null ? WindowStyle.SingleBorderWindow : WindowStyle.None,
-            ResizeMode = evidence is null ? ResizeMode.CanResize : ResizeMode.NoResize,
+            WindowStyle = evidence is null && touchCase is null ? WindowStyle.SingleBorderWindow : WindowStyle.None,
+            ResizeMode = evidence is null && touchCase is null ? ResizeMode.CanResize : ResizeMode.NoResize,
         };
 
         WpfMap? map = null;
@@ -117,11 +118,18 @@ internal static class Program
                 Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
             map.Faulted += error => Console.Error.WriteLine(error);
             window.Content = map;
+            using var touchCheck = touchCase is null ? null : new TouchCheck(window, map, cancellation);
 #if WINDOWS_PROBE
             check?.Attach(window, map);
 #endif
             await map.StartAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
+            if (touchCheck is not null)
+            {
+                await touchCheck.RunAsync(touchCase!);
+                if (!closing) window.Close();
+                return;
+            }
 #if WINDOWS_PROBE
             if (check != null)
             {
@@ -135,13 +143,19 @@ internal static class Program
         }
     }
 
-    internal static void SavePresented(WpfMap map, string path)
+    internal static BitmapSource PresentedBitmap(WpfMap map)
     {
         // Inspect the actual frozen source without adding a capture API to the control.
         var element = map.Children.OfType<MapBitmap>().Single();
         var field = typeof(MapBitmap).GetField("_bitmap", BindingFlags.Instance | BindingFlags.NonPublic);
         if (field?.GetValue(element) is not BitmapSource source)
             throw new InvalidOperationException("No presented map bitmap");
+        return source;
+    }
+
+    internal static void SavePresented(WpfMap map, string path)
+    {
+        var source = PresentedBitmap(map);
         using var bitmap = new SKBitmap(source.PixelWidth, source.PixelHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
         source.CopyPixels(Int32Rect.Empty, bitmap.GetPixels(), bitmap.ByteCount, bitmap.RowBytes);
         using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100);

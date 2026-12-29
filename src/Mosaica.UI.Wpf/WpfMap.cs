@@ -11,7 +11,7 @@ using Mosaica.Rendering;
 
 namespace Mosaica.UI.Wpf;
 
-internal sealed class WpfMap : Grid, IAsyncDisposable
+internal sealed partial class WpfMap : Grid, IAsyncDisposable
 {
     private readonly MapBitmap _bitmap = new();
     private readonly TextBlock _attribution = new()
@@ -58,13 +58,15 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         {
             var wasClosing = _closing;
             StopGlide();
+            CancelTouch();
             if (!wasClosing && _closing) return;
             _model.SetCamera(value);
         }
     }
-    internal bool IsPanning => _input.IsPanning || _glide is not null;
+    internal bool IsPanning => _input.IsPanning || _glide is not null || HasTouchInput || _touchFlick.IsGliding;
     internal bool IsClosing => _closing;
     internal bool IsDrawing => _adapter.IsDrawing;
+    internal ulong Revision => _model.Snapshot.Revision;
     internal string Attribution => _attribution.Text;
 
     internal static async Task<WpfMap> CreateAsync(MapStyle style, MapCamera camera, double width, double height,
@@ -104,6 +106,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         if (current.Width == ActualWidth && current.Height == ActualHeight && current.DeviceScale == scale) return;
 
         StopGlide();
+        CancelTouch();
         if (_closing || ActualWidth <= 0 || ActualHeight <= 0) return;
         // EndPan can notify app code that changes layout before returning.
         var updatedVisualScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
@@ -158,9 +161,10 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
-        if (_closing) return;
+        if (BlockMouseForTouch(e) || _closing) return;
+        StopTouchGlide();
         StopGlide();
-        if (_closing || !CaptureMouse()) return;
+        if (BlockMouseForTouch(e) || _closing || !CaptureMouse()) return;
         var point = ToScreen(e.GetPosition(this));
         _pressedAt = Stopwatch.GetTimestamp();
         _releaseVelocity.Clear();
@@ -180,7 +184,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (_closing || (!_input.IsPanning && _input.DoubleClickOrigin is null)) return;
+        if (BlockMouseForTouch(e) || _closing || (!_input.IsPanning && _input.DoubleClickOrigin is null)) return;
         var point = ToScreen(e.GetPosition(this));
         if (_input.DoubleClickOrigin is { } origin)
         {
@@ -201,6 +205,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
+        if (BlockMouseForTouch(e)) return;
         if (_input.DoubleClickOrigin is not null)
         {
             var anchor = ToScreen(e.GetPosition(this));
@@ -247,10 +252,12 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
-        if (_closing || _input.IsPanning) return;
+        if (BlockMouseForTouch(e) || _closing || _input.IsPanning) return;
+        StopTouchGlide();
         StopGlide();
-        if (_closing) return;
+        if (BlockMouseForTouch(e) || _closing) return;
         CancelDoubleClick();
+        if (BlockMouseForTouch(e) || _closing) return;
         e.Handled = _input.HandleWheel(e.Delta / 120.0, ToScreen(e.GetPosition(this)),
             _adapter.WheelStepInput.ReadVersion, _adapter.SubmitWheel);
     }
@@ -299,6 +306,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         _closing = true;
         StopGlide();
+        CancelTouch(releaseCaptures: true);
         _input.CancelDoubleClick();
         if (IsMouseCaptured) ReleaseMouseCapture();
         try { await _model.DisposeAsync(); }

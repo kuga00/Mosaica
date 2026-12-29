@@ -31,6 +31,7 @@ internal sealed class TouchFlick
         if (IsSampling) _samples.Record(time, point);
     }
 
+    // Sample before the contact is removed, then start using the post-release drag and work state.
     internal MapPanDecay? SampleRelease(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed)
     {
         var flick = IsSampling && !suppressed && contactCount == 1
@@ -40,10 +41,10 @@ internal sealed class TouchFlick
         return flick;
     }
 
-    internal void StartGlide(MapPanDecay? flick, ScreenPoint anchor, bool isTap,
+    internal void StartGlide(MapPanDecay? flick, ScreenPoint anchor, bool hasDoubleTapZoom,
         bool hasStartedDrag, bool hasWork, bool displayChanged)
     {
-        if (!isTap && hasStartedDrag && (hasWork || displayChanged) && flick is { } motion
+        if (!hasDoubleTapZoom && hasStartedDrag && (hasWork || displayChanged) && flick is { } motion
             && double.Hypot(motion.Displacement.X, motion.Displacement.Y) >= 4)
             _glide = new(motion, anchor);
     }
@@ -62,6 +63,7 @@ internal sealed class TouchFlick
         return (from, to, running);
     }
 
+    // The caller stops the glide if the map rejects a step.
     internal bool StopGlide()
     {
         if (_glide is null) return false;

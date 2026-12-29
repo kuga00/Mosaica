@@ -5,7 +5,10 @@ public sealed partial class MapModel
     private sealed record LoadStatus(MapLoadState? State, IReadOnlyList<MapLoadFailure> Failures);
     private LoadStatus _loadStatus = new(null, []);
 
-    /// <summary>Current load state, or null when there is no active load status.</summary>
+    /// <summary>
+    /// Current load state, or null when there is no active load status.
+    /// A successful draw of the current view can update a failed load state.
+    /// </summary>
     public MapLoadState? LoadState => Volatile.Read(ref _loadStatus).State;
     /// <summary>Failures associated with the current load state.</summary>
     public IReadOnlyList<MapLoadFailure> LoadFailures => Volatile.Read(ref _loadStatus).Failures;

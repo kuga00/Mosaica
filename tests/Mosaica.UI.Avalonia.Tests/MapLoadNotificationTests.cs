@@ -405,6 +405,7 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                     (MapLoadState.PartiallyLoaded, MapLoadProblem.AccessDenied),
                     (MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable),
                     (MapLoadState.Failed, MapLoadProblem.AccessDenied),
+                    (MapLoadState.PartiallyLoaded, MapLoadProblem.Unavailable),
                 }, observed);
             }
             finally { window.Close(); await map.DisposeAsync(); }
@@ -1119,6 +1120,57 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
                 map.PresentationMessageSinkForTesting = null;
                 window.Close();
                 await map.DisposeAsync();
+            }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task SuccessfulCurrentDrawRecoversFromRenderingFailure() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var map = new MapControl();
+            var window = TestWindow(map);
+            var model = map.Map;
+            var states = Observe(map);
+            var messages = new List<PresentationMessage>();
+            var originalHook = PresentationRenderer.AfterMapForTesting;
+            try
+            {
+                window.Show();
+                map.PresentationMessageSinkForTesting = messages.Add;
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => messages.Any(message => message.Packet?.LoadTicket is not null));
+                var initial = model.Snapshot;
+                var failedTicket = messages.Last(message => message.Packet?.LoadTicket is not null).Packet!.LoadTicket;
+                var handler = Assert.IsType<PresentationHandler>(map.CompositionHandlerForTesting);
+                foreach (var message in messages) handler.Apply(message);
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+
+                var fault = new InvalidOperationException("test draw fault");
+                PresentationRenderer.AfterMapForTesting = () => throw fault;
+                Assert.Same(fault, Record.Exception(() => handler.Render(surface.Canvas)));
+                PresentationRenderer.AfterMapForTesting = originalHook;
+                await Pump(window, () => model.LoadState == MapLoadState.Failed);
+                Assert.Equal(MapLoadFailureKind.Rendering, Assert.Single(model.LoadFailures).Kind);
+
+                messages.Clear();
+                var revision = model.SetCamera(new MapCamera(initial.Camera.Center, 1));
+                await Pump(window, () => map.AdapterAcceptedSnapshotForTesting?.Revision == revision
+                    && messages.Any(message => message.Packet is { LoadTicket: not null } packet
+                        && !ReferenceEquals(packet.LoadTicket, failedTicket)));
+                Assert.Same(initial.Content, model.Snapshot.Content);
+                Assert.Equal(MapLoadState.Failed, model.LoadState);
+                foreach (var message in messages) handler.Apply(message);
+                Assert.True(handler.Render(surface.Canvas));
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                Assert.Empty(model.LoadFailures);
+                Assert.Equal([MapLoadState.Loading, MapLoadState.Failed, MapLoadState.Loaded], states);
+            }
+            finally
+            {
+                PresentationRenderer.AfterMapForTesting = originalHook;
+                map.PresentationMessageSinkForTesting = null;
+                window.Close();
             }
         });
 

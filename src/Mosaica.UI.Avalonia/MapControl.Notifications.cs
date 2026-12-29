@@ -47,7 +47,7 @@ public sealed partial class MapControl
             && (currentPresentation?.Invoke() ?? true);
         PostNotification(() =>
         {
-            if (!IsCurrent() || LoadState == MapLoadState.Failed) return;
+            if (!IsCurrent()) return;
             if (state != MapLoadState.Loading && LoadState == state && LoadFailures.Count == failures.Count
                 && LoadFailures.Zip(failures).All(pair => pair.First.Kind == pair.Second.Kind
                     && pair.First.SourceId == pair.Second.SourceId

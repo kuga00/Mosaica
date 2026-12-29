@@ -9,7 +9,10 @@ public enum MapLoadState
     Loaded = 1,
     /// <summary>Some content loaded; inspect the failures for missing content.</summary>
     PartiallyLoaded = 2,
-    /// <summary>The map could not be loaded.</summary>
+    /// <summary>
+    /// The map could not be loaded or drawn. Drawing the current view can recover
+    /// from a tile or rendering failure. A style load failure requires a new style request.
+    /// </summary>
     Failed = 3,
 }
 

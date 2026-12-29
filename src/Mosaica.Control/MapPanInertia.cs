@@ -2,39 +2,6 @@ using Mosaica.Rendering;
 
 namespace Mosaica.Control;
 
-internal sealed class PanInertiaSamples
-{
-    private static readonly TimeSpan Window = TimeSpan.FromMilliseconds(160);
-    private readonly List<(TimeSpan Time, ScreenPoint Delta)> _moves = [];
-
-    internal void Clear() => _moves.Clear();
-
-    internal void Record(TimeSpan time, ScreenPoint delta)
-    {
-        Trim(time);
-        if (double.IsFinite(delta.X) && double.IsFinite(delta.Y) && (delta.X != 0 || delta.Y != 0))
-            _moves.Add((time, delta));
-    }
-
-    internal MapPanInertia? AtRelease(TimeSpan time)
-    {
-        Trim(time);
-        if (_moves.Count < 2) return null;
-        var elapsed = (_moves[^1].Time - _moves[0].Time).TotalSeconds;
-        var dx = 0d;
-        var dy = 0d;
-        foreach (var (_, delta) in _moves) { dx += delta.X; dy += delta.Y; }
-        return MapPanInertia.TryCreate(new(dx, dy), elapsed);
-    }
-
-    private void Trim(TimeSpan time)
-    {
-        var n = 0;
-        while (n < _moves.Count && time - _moves[n].Time > Window) n++;
-        if (n != 0) _moves.RemoveRange(0, n);
-    }
-}
-
 internal readonly record struct MapPanInertia(TimeSpan Duration, ScreenPoint Displacement)
 {
     // MapLibre GL JS v5.6.2 pan inertia, in logical pixels and seconds.

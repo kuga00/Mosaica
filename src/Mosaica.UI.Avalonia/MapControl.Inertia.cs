@@ -15,7 +15,7 @@ namespace Mosaica.UI.Avalonia;
 public sealed partial class MapControl
 {
     private sealed class PanInertiaRun(AvaloniaMapPresentationAdapter adapter, object epoch,
-        ConditionalCameraStart initial, MapSnapshot snapshot, ViewportSnapshot basis, MapPanInertia motion, long started,
+        ConditionalCameraStart initial, MapSnapshot snapshot, ViewportSnapshot basis, MapPanDecay motion, long started,
         LngLat center, LngLat dragEnd)
     {
         internal readonly AvaloniaMapPresentationAdapter Adapter = adapter;
@@ -23,7 +23,7 @@ public sealed partial class MapControl
         internal readonly ConditionalCameraStart Initial = initial;
         internal readonly MapSnapshot Snapshot = snapshot;
         internal readonly ViewportSnapshot Basis = basis;
-        internal readonly MapPanInertia Motion = motion;
+        internal readonly MapPanDecay Motion = motion;
         internal readonly long Started = started;
         internal LngLat Center = center;
         internal readonly LngLat DragEnd = dragEnd;
@@ -88,7 +88,7 @@ public sealed partial class MapControl
 
     private readonly TimeProvider _animationClock;
     private readonly IAnimationFrameScheduler _animationScheduler;
-    private readonly PanInertiaSamples _panInertiaSamples = new();
+    private readonly PanReleaseVelocity _panInertiaSamples = new();
     private long _panSampleStart;
     private PanInertiaRun? _panInertia;
     private PanPreviewDisplayEligibility? _inertiaPacketEligibility;
@@ -180,20 +180,21 @@ public sealed partial class MapControl
         public void Dispose() { lock (_gate) { if (!_disposed) { _disposed = true; lease.Dispose(); } } }
     }
 
-    private void BeginPanInertiaSamples()
+    private void BeginPanInertiaSamples(Point origin)
     {
         _panInertiaSamples.Clear();
         _panSampleStart = _animationClock.GetTimestamp();
+        _panInertiaSamples.Record(TimeSpan.Zero, ToScreen(origin));
     }
 
-    private void RecordPanInertiaSample(IPointer pointer, Point previous, Point current)
+    private void RecordPanInertiaSample(IPointer pointer, Point current)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive || pointer.Type != PointerType.Mouse) return;
         var now = _animationClock.GetElapsedTime(_panSampleStart, _animationClock.GetTimestamp());
-        _panInertiaSamples.Record(now, new(current.X - previous.X, current.Y - previous.Y));
+        _panInertiaSamples.Record(now, ToScreen(current));
     }
 
-    private bool TryBeginPanInertia(IPointer pointer)
+    private bool TryBeginPanInertia(IPointer pointer, Point point)
     {
         if (pointer.Type != PointerType.Mouse || !ReferenceEquals(pointer.Captured, this)
             || _presentationMode != MapPresentationMode.AdapterLive || TopLevel.GetTopLevel(this) is null
@@ -212,7 +213,8 @@ public sealed partial class MapControl
             return false;
 
         var now = _animationClock.GetTimestamp();
-        if (_panInertiaSamples.AtRelease(_animationClock.GetElapsedTime(_panSampleStart, now)) is not { } motion)
+        var velocity = _panInertiaSamples.AtRelease(_animationClock.GetElapsedTime(_panSampleStart, now), ToScreen(point));
+        if (MapPanDecay.TryCreate(velocity) is not { } motion)
             return false;
         var basis = new ViewportSnapshot(CreateCamera(visualCenter, preview.Viewport.Camera.Zoom), preview.Viewport.Metrics);
         var run = new PanInertiaRun(adapter, _panInteractionEpoch, initial, snapshot, basis, motion, now, visualCenter, dragEnd);
@@ -325,7 +327,7 @@ public sealed partial class MapControl
         try
         {
             var elapsed = _animationClock.GetElapsedTime(run.Started, _animationClock.GetTimestamp());
-            var displacement = run.Motion.At(elapsed);
+            var (displacement, running) = run.Motion.At(elapsed);
             var center = MapInputInteraction.DragCenter(run.Basis, default, displacement, subtractBeforeAdding: false);
             if (!IsCurrentInertia(run) || run.Ending) return;
             if (center != run.Center)
@@ -342,7 +344,7 @@ public sealed partial class MapControl
                 if (!IsCurrentInertia(run) || run.Ending) return;
                 RequestInvalidate();
             }
-            if (elapsed >= run.Motion.Duration) EndPanInertia(commit: true, naturalEnd: true);
+            if (!running) EndPanInertia(commit: true, naturalEnd: true);
             else
             {
                 QueueInertiaPanCenter(run);

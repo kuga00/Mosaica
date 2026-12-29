@@ -29,14 +29,14 @@ public sealed partial class D1PresentationAdapterTests
             f.Control.PanCenterPostForTesting = submit => { requests++; submit(); };
             var start = f.ReleaseFast();
             var sourceCenter = f.Control.PanPreviewViewportForTesting!.Camera.CenterWorld;
-            var movement = MapPanInertia.TryCreate(new(52, 0), 0.02)!.Value;
+            var movement = MapPanDecay.TryCreate(new(2600, 0))!.Value;
             var basis = new ViewportSnapshot(new CameraState(WebMercator.Project(start), 2, 0, Insets.Zero),
                 MapInputInteraction.SnapshotViewport(before).Metrics);
             f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => { syncCalls++; return true; };
             Assert.Equal(seq, f.Adapter.InputSequenceForTesting);
             Assert.True(f.Control.IsPanningForTesting);
             Assert.Null(f.ActivePointer);
-            f.Clock.Step(140);
+            f.Clock.Step(40);
             Assert.Equal(seq, f.Adapter.InputSequenceForTesting);
             var presented = f.Control.PanPreviewVisualCenterForTesting;
             Assert.NotEqual(start, presented);
@@ -48,7 +48,7 @@ public sealed partial class D1PresentationAdapterTests
             Assert.Same(accepted, f.Control.AdapterAcceptedSnapshotForTesting);
 
             // The first buffer uses the current tick plus the default lead time.
-            f.Clock.Step(300);
+            f.Clock.Step(200);
             await Eventually(() =>
             {
                 f.Render();
@@ -57,7 +57,7 @@ public sealed partial class D1PresentationAdapterTests
                     && p.Metrics.LogicalSize == logical;
             });
             Assert.Equal(max, f.Adapter.SessionViewportForTesting.Metrics.LogicalSize.Width);
-            var predicted = MapInputInteraction.DragCenter(basis, default, movement.At(TimeSpan.FromMilliseconds(640)), false);
+            var predicted = MapInputInteraction.DragCenter(basis, default, movement.At(TimeSpan.FromMilliseconds(440)).Offset, false);
             Assert.InRange(Math.Abs(WebMercator.Project(predicted).X - f.Adapter.SessionViewportForTesting.Camera.CenterWorld.X), 0, 1e-6);
             Assert.Equal(generation + 1, f.Adapter.SessionForTesting.Generation);
             await Eventually(() =>
@@ -96,7 +96,7 @@ public sealed partial class D1PresentationAdapterTests
             await using var f = await InertiaFixture.Create();
             var generation = f.Adapter.SessionForTesting.Generation;
             f.ReleaseFast(43);
-            f.Clock.Step(200);
+            f.Clock.Step(100);
             await Eventually(() =>
             {
                 f.Render();
@@ -132,7 +132,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 await Eventually(() => { f.Render(); return entered.Task.IsCompleted; });
                 var start = f.ReleaseAfterMoves(43);
-                f.Clock.Step(1000);
+                f.Clock.Step(700);
                 Assert.True(ImagesIsBackground(f.RenderWithoutDrawing()));
                 Assert.True(f.DrawWithoutPosts());
                 Assert.Equal(oldGeneration, f.Adapter.SessionForTesting.Generation);
@@ -147,10 +147,10 @@ public sealed partial class D1PresentationAdapterTests
                     return f.Adapter.SessionForTesting.Generation == oldGeneration + 1
                         && !ReferenceEquals(oldImage, f.Control.PanPreviewImageForTesting);
                 });
-                var motion = MapPanInertia.TryCreate(new(86, 0), 0.02)!.Value;
+                var motion = MapPanDecay.TryCreate(new(4300, 0))!.Value;
                 var basis = new ViewportSnapshot(new CameraState(WebMercator.Project(start), 2, 0, Insets.Zero),
                     MapInputInteraction.SnapshotViewport(f.Model.Snapshot).Metrics);
-                var predicted = MapInputInteraction.DragCenter(basis, default, motion.At(TimeSpan.FromMilliseconds(1300)), false);
+                var predicted = MapInputInteraction.DragCenter(basis, default, motion.At(TimeSpan.FromMilliseconds(1000)).Offset, false);
                 Assert.InRange(Math.Abs(WebMercator.Project(predicted).X - f.Control.PanPreviewViewportForTesting!.Camera.CenterWorld.X), 0, 1e-6);
                 Assert.Equal(2, Volatile.Read(ref captures));
                 Assert.Equal(seq, f.Adapter.InputSequenceForTesting);
@@ -226,7 +226,7 @@ public sealed partial class D1PresentationAdapterTests
             f.Window.MouseDown(new Point(160, 160), MouseButton.Left);
             f.Clock.Advance(20);
             f.Window.MouseMove(new Point(108, 160));
-            f.Clock.Advance(200);
+            f.Clock.Advance(100);
             f.Window.MouseMove(new Point(134, 160));
             f.Clock.Advance(20);
             f.Window.MouseMove(new Point(160, 160));
@@ -722,7 +722,7 @@ public sealed partial class D1PresentationAdapterTests
 
             f.Control.RetainTemporaryPanPreviewForPanBuffer(keepDisjointBasis: true);
             Assert.False(packet.DrawEligibility!.IsEligible);
-            f.Clock.Step(40);
+            f.Clock.Step(20);
             Assert.NotEqual(position, f.Control.PanPreviewVisualCenterForTesting);
             using var fresh = new InjectedSkiaFeature(320, 320, 1);
             Assert.True(display.RenderWithFeature(fresh));
@@ -1522,9 +1522,9 @@ public sealed partial class D1PresentationAdapterTests
         internal void MoveTwice(double delta = 26)
         {
             Window.MouseDown(new Point(160, 160), MouseButton.Left);
-            Clock.Advance(20);
+            Clock.Advance(10);
             Window.MouseMove(new Point(160 + delta, 160));
-            Clock.Advance(20);
+            Clock.Advance(10);
             Window.MouseMove(new Point(160 + 2 * delta, 160));
         }
 

@@ -9,6 +9,8 @@ internal readonly struct MapPanDecay
     private readonly double _distance;
     private readonly double _rate;
 
+    internal ScreenPoint Displacement => new(_direction.X * _distance, _direction.Y * _distance);
+
     private MapPanDecay(ScreenPoint direction, double distance, double speed)
     {
         _direction = direction;
@@ -33,8 +35,8 @@ internal readonly struct MapPanDecay
         if (elapsed <= TimeSpan.Zero) return (default, true);
 
         var left = Math.Exp(-_rate * elapsed.TotalSeconds);
-        var running = _distance * left > StopDistance;
-        var reached = running ? _distance * (1 - left) : _distance;
-        return (new(_direction.X * reached, _direction.Y * reached), running);
+        if (_distance * left <= StopDistance) return (Displacement, false);
+        var reached = _distance * (1 - left);
+        return (new(_direction.X * reached, _direction.Y * reached), true);
     }
 }

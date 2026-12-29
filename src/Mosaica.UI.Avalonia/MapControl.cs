@@ -790,6 +790,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
+        if (e.Pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
+            BeginPanInertiaSamples(point.Position);
+
         if (_presentationMode == MapPresentationMode.AdapterLive && e.Pointer.Type == PointerType.Mouse
             && point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && e.ClickCount == 2)
         {
@@ -825,8 +828,6 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _panInputCenter = null;
         _activePointer = pointer;
         _previousPointer = origin;
-        if (pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
-            BeginPanInertiaSamples();
         _panPreviewCaptureAttempted = false;
     }
 
@@ -872,7 +873,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
         if (current != _previousPointer) ClearInertiaRelease();
-        RecordPanInertiaSample(e.Pointer, _previousPointer, current);
+        RecordPanInertiaSample(e.Pointer, current);
         var viewport = GetInputViewport();
         var requestedCenter = MapInputInteraction.DragCenter(
             viewport, new ScreenPoint(_previousPointer.X, _previousPointer.Y),
@@ -952,7 +953,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var isClick = press is not null && ReferenceEquals(press.Pointer, e.Pointer)
             && ReferenceEquals(e.Pointer.Captured, this) && e.GetPosition(this) == press.Point
             && e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonReleased;
-        if (!TryBeginPanInertia(e.Pointer))
+        if (!TryBeginPanInertia(e.Pointer, e.GetPosition(this)))
         {
             StopPointerInteraction(ordinaryRelease: true);
             if (isClick) FinishMapClick(press!, 4);

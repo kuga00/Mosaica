@@ -29,6 +29,7 @@ internal sealed class MapTouchInteraction
     private Motion? _inFlight;
     internal int Count => _points.Count;
     internal bool Suppressed => _suppressed;
+    internal bool HasStartedDrag { get; private set; }
     internal bool HasContacts => Count != 0;
     internal bool HasWork => _segments.TryPeek(out var segment) && segment.Settled != segment.Latest;
     internal bool Contains(int id) => _points.ContainsKey(id);
@@ -47,6 +48,7 @@ internal sealed class MapTouchInteraction
                 _downTime = time;
                 _downBasis = basis;
                 _tapCandidate = true;
+                HasStartedDrag = false;
                 if (_firstTap is { } tap && (tap.Basis != basis || time - tap.Time > TimeSpan.FromMilliseconds(350)))
                     _firstTap = null;
                 break;
@@ -72,6 +74,7 @@ internal sealed class MapTouchInteraction
         if (_tapCandidate)
         {
             CancelTaps();
+            HasStartedDrag = true;
             _segments.Enqueue(new(new(_down)));
         }
         if (_segments.Count != 0) _segments.Last().Latest = new(point);
@@ -130,6 +133,7 @@ internal sealed class MapTouchInteraction
     internal void AbortContacts()
     {
         _suppressed = HasContacts;
+        HasStartedDrag = false;
         _segments.Clear();
         _inFlight = null;
         CancelTaps();

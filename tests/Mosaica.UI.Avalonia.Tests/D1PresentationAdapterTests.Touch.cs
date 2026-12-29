@@ -73,6 +73,71 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task TouchWithinTapSlopDoesNotGlideWhileThePreviousDisplayIsStillChanged(bool longTap) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(zoom: 14);
+            var initial = f.Model.Snapshot;
+            var previous = TouchFinger(1);
+            TouchPress(f, previous, 80);
+            TouchMove(f, previous, 100);
+            f.Clock.Step(16);
+            TouchRelease(f, previous, 100);
+            var before = f.Model.Snapshot;
+            Assert.NotSame(initial, before);
+            Assert.Equal(0, f.Clock.Count);
+
+            var finger = TouchFinger(2);
+            TouchPress(f, finger, 160);
+            var display = ControlField("_touchDisplay").GetValue(f.Control);
+            Assert.NotNull(display);
+            Assert.True((bool)display.GetType().GetField("HasChanged",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(display)!);
+            if (longTap)
+            {
+                f.Clock.Advance(251);
+                TouchMove(f, finger, 160);
+            }
+            f.Clock.Advance(1);
+            TouchMove(f, finger, 162);
+            f.Clock.Advance(1);
+            TouchMove(f, finger, 160);
+            f.Clock.Advance(1);
+            TouchRelease(f, finger, 160);
+
+            for (var i = 0; i < 3 && f.Clock.Count > 0; i++) f.Clock.Step(16);
+            Assert.Same(before, f.Model.Snapshot);
+            Assert.Equal(0, f.Clock.Count);
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task TouchReturningToPressBeforeDrawingDoesNotGlide() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = await InertiaFixture.Create(zoom: 14);
+            var before = f.Model.Snapshot;
+            var finger = TouchFinger(1);
+            TouchPress(f, finger, 160);
+            f.Clock.Advance(1);
+            TouchMove(f, finger, 164);
+            f.Clock.Advance(1);
+            TouchMove(f, finger, 160);
+            f.Clock.Advance(1);
+            TouchRelease(f, finger, 160);
+
+            Assert.Null(ControlField("_touchDisplay").GetValue(f.Control));
+            Assert.Equal(1, f.Clock.Count);
+            // Run the pending drag callback without drawing. It should leave no glide callback.
+            f.Clock.Step(16);
+            Assert.Equal(0, f.Clock.Count);
+            Assert.Same(before, f.Model.Snapshot);
+        });
+
+    [Trait("Category", "E2E")]
     [Fact]
     public Task TouchPinchEndsWithBothSegmentsWithoutWaitingForAnotherMove() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

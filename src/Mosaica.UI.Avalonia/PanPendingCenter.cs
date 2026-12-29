@@ -72,7 +72,7 @@ public sealed partial class MapControl
     {
         var elapsed = _animationClock.GetElapsedTime(run.Started, _animationClock.GetTimestamp());
         var lookAhead = run.BufferDuration ?? TimeSpan.FromMilliseconds(200);
-        var displacement = run.Motion.At(elapsed + lookAhead);
+        var (displacement, _) = run.Motion.At(elapsed + lookAhead);
         return MapInputInteraction.DragCenter(run.Basis, default, displacement, subtractBeforeAdding: false);
     }
 

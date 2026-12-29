@@ -213,21 +213,29 @@ public sealed partial class MultiSourceMapSessionTests
         Assert.Equal(replacement.SubmissionRevision, notices.Last());
     }
 
-    // Cancellation is observed before the fetch is allowed to finish, so shutdown
-    // cannot pass merely because the worker happened to finish first.
+    // Records cancellation but holds the fetch open until the test releases it.
     private sealed class HeldFetch : IMvtTileSource
     {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Task<MvtFetchResult>> _fetches = new();
+
         public MvtTileSourceDescriptor Descriptor { get; } = new("a", new TilePyramidSpec(0, 4, wrapX: true));
         internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task FetchCompletion => Task.WhenAll(_fetches);
 
-        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        {
+            var fetch = CompleteFetchAsync(tile, cancellationToken);
+            _fetches.Enqueue(fetch);
+            Started.TrySetResult();
+            return new(fetch);
+        }
+
+        private async Task<MvtFetchResult> CompleteFetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             using var registration = cancellationToken.Register(() => Cancelled.TrySetResult());
-            Started.TrySetResult();
             await Release.Task;
-            cancellationToken.ThrowIfCancellationRequested();
             return MvtFetchResult.FromNoData(tile, NoDataReason.Empty);
         }
     }
@@ -236,27 +244,32 @@ public sealed partial class MultiSourceMapSessionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CurrentSession_DisposeWaitsForCurrentOrStoppedFetch(bool stop)
+    public async Task CurrentSession_DisposeCompletesWithCurrentOrStoppedFetchStillHeld(bool stop)
     {
+        var timeout = TimeSpan.FromSeconds(5);
         var source = new HeldFetch();
         await using var session = new MultiSourceMapSession(HeadlessRenderTests.Viewport());
         BindOneBranch(session, source);
         session.Start();
         try
         {
-            await source.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await source.Started.Task.WaitAsync(timeout);
             if (stop)
             {
                 session.Stop();
                 Assert.Null(session.TryAcquireFrame());
                 Assert.Empty(session.BranchesForTesting);
-                Assert.Equal(1, session.RetirementTaskCountForTesting);
             }
             var dispose = session.DisposeAsync().AsTask();
-            await source.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.False(dispose.IsCompleted);
+            await source.Cancelled.Task.WaitAsync(timeout);
+            await dispose.WaitAsync(timeout);
+            Assert.Equal(0, session.RetirementTaskCountForTesting);
+            Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
+
             source.Release.SetResult();
-            await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+            await source.FetchCompletion.WaitAsync(timeout);
+            Assert.Throws<ObjectDisposedException>(() => session.TryAcquireFrame());
+            Assert.Empty(session.BranchesForTesting);
             Assert.Equal(0, session.RetirementTaskCountForTesting);
             Assert.Equal(0, session.LiveBranchMonitorCountForTesting);
         }

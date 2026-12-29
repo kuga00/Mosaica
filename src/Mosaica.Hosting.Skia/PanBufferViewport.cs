@@ -8,12 +8,29 @@ internal static class PanBufferViewport
 {
     internal const int MarginLogicalPixels = 500;
 
+    // Use the reference visible viewport at the destination's logical size. A buffered
+    // reference can reach the threshold at rest. For an image-based reference, as in
+    // Avalonia, pass the Translation offset to the four-argument overload.
+    internal static bool ReachedThreshold(ViewportSnapshot reference, ViewportSnapshot destination, SizeD image)
+    {
+        var (_, x, y) = PanImagePlacement.Scaled(reference, destination);
+        return ReachedThreshold(image, destination.Metrics.LogicalSize, x, y);
+    }
+
     internal static bool ReachedThreshold(SizeD image, SizeD visible, double offsetX, double offsetY)
     {
         var marginX = (image.Width - visible.Width) / 2;
         var marginY = (image.Height - visible.Height) / 2;
         if (marginX <= 0 || marginY <= 0) return false;
         return Math.Abs(offsetX) >= marginX / 2 || Math.Abs(offsetY) >= marginY / 2;
+    }
+
+    internal static LngLat PredictInertiaCenter(
+        ViewportSnapshot basis, MapPanInertia motion, TimeSpan elapsed, TimeSpan? bufferDuration)
+    {
+        var lookAhead = bufferDuration ?? TimeSpan.FromMilliseconds(200);
+        var displacement = motion.At(elapsed + lookAhead);
+        return MapInputInteraction.DragCenter(basis, default, displacement, subtractBeforeAdding: false);
     }
 
     internal static ViewportSnapshot Create(MapSnapshot snapshot)

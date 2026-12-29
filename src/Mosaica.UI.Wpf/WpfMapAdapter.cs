@@ -109,9 +109,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             return false;
 
         // Measure from the last request, even while its replacement image is still being drawn.
-        var offset = ImageTransform(last.Visible, viewport);
-        return !PanBufferViewport.ReachedThreshold(last.Draw.Metrics.LogicalSize,
-            viewport.Metrics.LogicalSize, offset.OffsetX, offset.OffsetY);
+        return !PanBufferViewport.ReachedThreshold(last.Visible, viewport, last.Draw.Metrics.LogicalSize);
     }
 
     private void Configure(MapSnapshot snapshot, MapContent content)
@@ -277,6 +275,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void Present(RenderedMap image)
     {
+        // Unlike FrameAdmissionPolicy, WPF can show a slightly older, overlapping image during movement.
         if (_applied is not { } snapshot || !ReferenceEquals(snapshot.Content, image.Content)
             || (_visible is { } previous && image.Sequence <= previous.Sequence))
             return;
@@ -308,23 +307,15 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private static bool OverlapsViewport(RenderedMap image, ViewportSnapshot viewport)
     {
-        var placement = ImageTransform(image.Range.Draw, viewport);
-        var size = viewport.Metrics.LogicalSize;
-        return placement.OffsetX < size.Width && placement.OffsetY < size.Height
-            && placement.OffsetX + placement.M11 * image.Bitmap.Width > 0
-            && placement.OffsetY + placement.M22 * image.Bitmap.Height > 0;
+        var (scale, x, y) = PanImagePlacement.Scaled(image.Range.Draw, viewport);
+        return PanImagePlacement.OverlapsViewport(x, y, scale * image.Bitmap.Width,
+            scale * image.Bitmap.Height, viewport.Metrics.LogicalSize);
     }
 
     private static Matrix ImageTransform(ViewportSnapshot source, ViewportSnapshot destination)
     {
-        var ratio = Math.Pow(2, destination.Camera.Zoom - source.Camera.Zoom);
-        var center = source.Camera.CenterWorld;
-        var worldWidth = 2 * WebMercator.WorldExtentMeters;
-        var nearestX = center.X + worldWidth * Math.Round((destination.Camera.CenterWorld.X - center.X) / worldWidth);
-        var screen = new ScreenProjector(destination).Project(new RenderInputPoint.World(new WorldXY(nearestX, center.Y)));
-        return new Matrix(ratio, 0, 0, ratio,
-            screen.X - ratio * source.Metrics.LogicalSize.Width / 2,
-            screen.Y - ratio * source.Metrics.LogicalSize.Height / 2);
+        var (scale, x, y) = PanImagePlacement.Scaled(source, destination);
+        return new Matrix(scale, 0, 0, scale, x, y);
     }
 
     public async ValueTask StopAsync(CancellationToken cancellationToken)

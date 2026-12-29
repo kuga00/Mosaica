@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -22,11 +23,14 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         Foreground = Brushes.Black,
     };
     private readonly MapInputInteraction _input = new();
+    private readonly PanReleaseVelocity _releaseVelocity = new();
     private readonly OwnedMapContent _content;
     private readonly WpfMapAdapter _adapter;
     private readonly MapModel _model;
     private MapSnapshot? _lastComplete;
     private ScreenPoint _previous;
+    private long _pressedAt;
+    private GlideRun? _glide;
     private bool _closing;
 
     private WpfMap(OwnedMapContent content, MapCamera camera, double width, double height)
@@ -50,9 +54,16 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     internal MapCamera Camera
     {
         get => _model.Camera;
-        set => _model.SetCamera(value);
+        set
+        {
+            var wasClosing = _closing;
+            StopGlide();
+            if (!wasClosing && _closing) return;
+            _model.SetCamera(value);
+        }
     }
-    internal bool IsPanning => _input.IsPanning;
+    internal bool IsPanning => _input.IsPanning || _glide is not null;
+    internal bool IsClosing => _closing;
     internal bool IsDrawing => _adapter.IsDrawing;
     internal string Attribution => _attribution.Text;
 
@@ -78,11 +89,26 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         return _model.StartAsync(cancellationToken);
     }
 
-    private void UpdateSize()
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
+        base.OnDpiChanged(oldDpi, newDpi);
+        UpdateSize(newDpi);
+    }
+
+    private void UpdateSize(DpiScale? dpi = null)
+    {
+        if (_closing || _model is null) return;
+        var current = _model.Snapshot.Viewport;
+        var visualScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        var scale = dpi?.DpiScaleX ?? visualScale;
+        if (current.Width == ActualWidth && current.Height == ActualHeight && current.DeviceScale == scale) return;
+
+        StopGlide();
         if (_closing || ActualWidth <= 0 || ActualHeight <= 0) return;
-        var dpi = VisualTreeHelper.GetDpi(this);
-        var viewport = new MapViewport(ActualWidth, ActualHeight, dpi.DpiScaleX);
+        // EndPan can notify app code that changes layout before returning.
+        var updatedVisualScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (updatedVisualScale != visualScale) scale = updatedVisualScale;
+        var viewport = new MapViewport(ActualWidth, ActualHeight, scale);
         if (_model.Snapshot.IsRunning) _adapter.RequestViewport(viewport);
         else _model.SetViewport(viewport);
     }
@@ -99,12 +125,16 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
 
     internal void ReportFrame(MapSnapshot snapshot, bool complete, long sequence)
     {
+        if (_closing) return;
         if (complete) _lastComplete = snapshot;
         FramePresented?.Invoke(snapshot.Camera, snapshot.Revision, sequence,
             snapshot.Viewport.Width, snapshot.Viewport.Height, complete);
     }
 
-    internal void ReportFault(Exception exception) => Faulted?.Invoke(exception);
+    internal void ReportFault(Exception exception)
+    {
+        if (!_closing) Faulted?.Invoke(exception);
+    }
 
     internal async Task<byte[]> RenderHeadlessAsync()
     {
@@ -128,8 +158,13 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        if (_closing) return;
+        StopGlide();
         if (_closing || !CaptureMouse()) return;
         var point = ToScreen(e.GetPosition(this));
+        _pressedAt = Stopwatch.GetTimestamp();
+        _releaseVelocity.Clear();
+        _releaseVelocity.Record(TimeSpan.Zero, point);
         if (e.ClickCount == 2) _input.BeginDoubleClick(point);
         else BeginPan(point);
         e.Handled = true;
@@ -157,6 +192,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
         var snapshot = _model.Snapshot;
         var center = MapInputInteraction.DragCenter(MapInputInteraction.SnapshotViewport(snapshot),
             _previous, point, subtractBeforeAdding: true);
+        _releaseVelocity.Record(Stopwatch.GetElapsedTime(_pressedAt), point);
         _previous = point;
         _adapter.RequestCamera(new MapCamera(center, snapshot.Camera.Zoom));
         e.Handled = true;
@@ -180,7 +216,9 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
             return;
         }
         if (!_input.IsPanning) return;
-        EndPan();
+        _input.EndPan();
+        if (_closing || !IsMouseCaptured || !StartGlide(ToScreen(e.GetPosition(this))))
+            EndPan();
         ReleaseMouseCapture();
         e.Handled = true;
     }
@@ -189,6 +227,7 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         base.OnLostMouseCapture(e);
         _input.CancelDoubleClick();
+        _releaseVelocity.Clear();
         if (_input.IsPanning) EndPan();
     }
 
@@ -209,6 +248,8 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
     {
         base.OnMouseWheel(e);
         if (_closing || _input.IsPanning) return;
+        StopGlide();
+        if (_closing) return;
         CancelDoubleClick();
         e.Handled = _input.HandleWheel(e.Delta / 120.0, ToScreen(e.GetPosition(this)),
             _adapter.WheelStepInput.ReadVersion, _adapter.SubmitWheel);
@@ -216,9 +257,48 @@ internal sealed class WpfMap : Grid, IAsyncDisposable
 
     private static ScreenPoint ToScreen(Point point) => new(point.X, point.Y);
 
+    private bool StartGlide(ScreenPoint point)
+    {
+        var velocity = _releaseVelocity.AtRelease(Stopwatch.GetElapsedTime(_pressedAt), point);
+        if (MapPanDecay.TryCreate(velocity) is not { } decay) return false;
+
+        _glide = new GlideRun(decay, MapInputInteraction.SnapshotViewport(_model.Snapshot), Stopwatch.GetTimestamp());
+        CompositionTarget.Rendering += TickGlide;
+        return true;
+    }
+
+    private void TickGlide(object? sender, EventArgs args)
+    {
+        if (_glide is not { } run || _closing || args is not RenderingEventArgs frame
+            || run.LastFrame == frame.RenderingTime)
+            return;
+        run.LastFrame = frame.RenderingTime;
+        var (offset, running) = run.Decay.At(Stopwatch.GetElapsedTime(run.Started));
+        var center = MapInputInteraction.DragCenter(run.Basis, default, offset, subtractBeforeAdding: false);
+        _adapter.RequestCamera(new MapCamera(center, run.Basis.Camera.Zoom));
+        if (!running && ReferenceEquals(_glide, run)) StopGlide();
+    }
+
+    private void StopGlide()
+    {
+        if (_glide is null) return;
+        _glide = null;
+        CompositionTarget.Rendering -= TickGlide;
+        if (!_closing) _adapter.EndPan();
+    }
+
+    private sealed class GlideRun(MapPanDecay decay, ViewportSnapshot basis, long started)
+    {
+        internal MapPanDecay Decay { get; } = decay;
+        internal ViewportSnapshot Basis { get; } = basis;
+        internal long Started { get; } = started;
+        internal TimeSpan? LastFrame { get; set; }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _closing = true;
+        StopGlide();
         _input.CancelDoubleClick();
         if (IsMouseCaptured) ReleaseMouseCapture();
         try { await _model.DisposeAsync(); }

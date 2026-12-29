@@ -71,7 +71,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void Apply(MapSnapshot snapshot)
     {
-        if (_disposed || !snapshot.IsRunning || snapshot.Content is not { } content) return;
+        if (_disposed || _view.IsClosing || !snapshot.IsRunning || snapshot.Content is not { } content) return;
 
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         // Only the dispatcher changes the session. Retiring branches must wait for capture.
@@ -156,7 +156,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private RenderRequest? CurrentRequest()
     {
-        if (!_running || _applied is not { Content: { } content } snapshot
+        if (!_running || _view.IsClosing || _applied is not { Content: { } content } snapshot
             || snapshot.Viewport.Width == 0 || snapshot.Viewport.Height == 0
             || _applyPending || _submitted is not { } submitted || _session.GetFrameRequest() is not { } key)
             return null;
@@ -276,7 +276,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private void Present(RenderedMap image)
     {
         // Unlike FrameAdmissionPolicy, WPF can show a slightly older, overlapping image during movement.
-        if (_applied is not { } snapshot || !ReferenceEquals(snapshot.Content, image.Content)
+        if (_view.IsClosing || _applied is not { } snapshot || !ReferenceEquals(snapshot.Content, image.Content)
             || (_visible is { } previous && image.Sequence <= previous.Sequence))
             return;
 
@@ -298,7 +298,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _visible = image;
         _view.PresentBitmap(image.Bitmap, ImageTransform(image.Range.Draw, viewport));
         _view.ReportFrame(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
-        FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(snapshot.Revision, (ulong)image.Sequence));
+        if (!_view.IsClosing)
+            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(snapshot.Revision, (ulong)image.Sequence));
     }
 
     private bool IsCurrentComplete(RenderedMap image, ViewportSnapshot viewport) =>

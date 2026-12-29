@@ -63,7 +63,7 @@ public sealed partial class MapControl
         using var loan = raster.Images.TryAcquire();
         if (loan is null || loan.Value.Scene is not null) return false;
         _touch.Clear();
-        ResetTouchFlick();
+        _touchFlick.Clear();
         _touchBasis = null;
         _touchEpoch = null;
         _touchReservation = null;
@@ -210,7 +210,7 @@ public sealed partial class MapControl
 
     private void TryFinishTouchPresentation()
     {
-        if (!TouchOwnsInput && _touchGlide is null && _touchDisplay is { } display && HasCurrentCompleteTouchFrame(display)
+        if (!TouchOwnsInput && !_touchFlick.IsGliding && _touchDisplay is { } display && HasCurrentCompleteTouchFrame(display)
             && _compositionPacket is { VisualOnly: false } packet && ReferenceEquals(packet, _touchLastDrawn))
             RetireTouchPresentation();
     }
@@ -305,7 +305,7 @@ public sealed partial class MapControl
 
         // The glide can replay the already-held image. Don't start a new
         // raster worker for each animation tick; render the final camera normally.
-        if (_touchGlide is not null && display.Raster is not null)
+        if (_touchFlick.IsGliding && display.Raster is not null)
         { RenderTouchRaster(display); return true; }
 
         // Only reclaim previous jobs. The ordinary Render branches after this

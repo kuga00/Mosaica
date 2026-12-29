@@ -1,0 +1,78 @@
+using Mosaica.Rendering;
+
+namespace Mosaica.Control;
+
+internal sealed class TouchFlick
+{
+    private sealed class Glide(MapPanDecay motion, ScreenPoint anchor)
+    {
+        internal MapPanDecay Motion { get; } = motion;
+        internal ScreenPoint Anchor { get; } = anchor;
+        internal TimeSpan? Start { get; set; }
+        internal ScreenPoint Applied { get; set; }
+    }
+
+    private readonly PanReleaseVelocity _samples = new();
+    private Glide? _glide;
+
+    internal bool IsSampling { get; private set; }
+    internal bool IsGliding => _glide is not null;
+
+    internal bool Press(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed, bool otherPointerHeld)
+    {
+        IsSampling = contactCount == 1 && !suppressed && !otherPointerHeld;
+        if (IsSampling) _samples.Record(time, point);
+        else _samples.Clear(); // A pinch never becomes a flick on finger-up.
+        return IsSampling;
+    }
+
+    internal void Move(ScreenPoint point, TimeSpan time)
+    {
+        if (IsSampling) _samples.Record(time, point);
+    }
+
+    internal MapPanDecay? SampleRelease(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed)
+    {
+        var flick = IsSampling && !suppressed && contactCount == 1
+            ? MapPanDecay.TryCreate(_samples.AtRelease(time, point)) : null;
+        IsSampling = false;
+        _samples.Clear();
+        return flick;
+    }
+
+    internal void StartGlide(MapPanDecay? flick, ScreenPoint anchor, bool isTap,
+        bool hasStartedDrag, bool hasWork, bool displayChanged)
+    {
+        if (!isTap && hasStartedDrag && (hasWork || displayChanged) && flick is { } motion
+            && double.Hypot(motion.Displacement.X, motion.Displacement.Y) >= 4)
+            _glide = new(motion, anchor);
+    }
+
+    internal (ScreenPoint From, ScreenPoint To, bool Running)? Advance(TimeSpan time)
+    {
+        if (_glide is not { } glide) return null;
+
+        var elapsed = time - (glide.Start ??= time);
+        var (displacement, running) = glide.Motion.At(elapsed);
+        var anchor = glide.Anchor;
+        var from = new ScreenPoint(anchor.X + glide.Applied.X, anchor.Y + glide.Applied.Y);
+        var to = new ScreenPoint(anchor.X + displacement.X, anchor.Y + displacement.Y);
+        glide.Applied = displacement;
+        if (!running) _glide = null;
+        return (from, to, running);
+    }
+
+    internal bool StopGlide()
+    {
+        if (_glide is null) return false;
+        _glide = null;
+        return true;
+    }
+
+    internal void Clear()
+    {
+        _samples.Clear();
+        IsSampling = false;
+        _glide = null;
+    }
+}

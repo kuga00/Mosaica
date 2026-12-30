@@ -55,6 +55,7 @@ public sealed partial class MapControl
             _touchReservation = null;
             ResetWheelInput();
             CancelDoubleClickCandidate();
+            if (_compositionHandler?.PressHold is { HoldsNaturalRelease: true }) ClearPressPresentationHold();
             stoppedPan = EndPanInertia(commit: true, handToPress: true);
             if (!stoppedPan) RetirePanForTouch();
             if (!ReferenceEquals(_touchEpoch, epoch) || !ReferenceEquals(_presentationAdapter, adapter)

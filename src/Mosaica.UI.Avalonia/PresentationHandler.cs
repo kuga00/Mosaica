@@ -103,20 +103,23 @@ internal sealed class InertiaPresentationHandoff
     }
 }
 
-internal sealed class PressPresentationHold(PresentationPacket packet, PresentationImages images, MapSnapshot basis)
+internal sealed class PressPresentationHold(PresentationPacket packet, PresentationImages images, MapSnapshot basis,
+    ulong? naturalReleaseInput = null, PresentationStamp? selectedFinalStamp = null)
 {
     private readonly object _gate = new();
     private PresentationImages? _images = images;
     private WorldXY _center = packet.Position.Center;
     private long _boundary = long.MaxValue;
     private MapCamera? _requestedCamera;
-    private ulong? _latestInput;
+    private readonly ulong? _naturalReleaseInput = naturalReleaseInput;
+    private ulong? _latestInput = naturalReleaseInput;
     private ulong? _pressStopInput;
     private MapCamera? _pressStopCamera;
     private InertiaPresentationHandoff? _inertiaBridge;
     private WorldXY _inertiaCenter;
     private readonly HashSet<ulong> _ownedInputs = [];
     internal MapSnapshot Basis { get; } = basis;
+    internal bool HoldsNaturalRelease => _naturalReleaseInput.HasValue;
     internal bool HasMoved { get { lock (_gate) return _requestedCamera is not null; } }
 
     internal PresentationPacket? BorrowForTouch(Func<PresentationPacket, PresentationPacket?> borrow)
@@ -182,7 +185,7 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     {
         lock (_gate)
         {
-            if (sequence is not { } value || !_ownedInputs.Contains(value)) return false;
+            if (sequence is not { } value || value != _naturalReleaseInput && !_ownedInputs.Contains(value)) return false;
             _ownedInputs.RemoveWhere(older => older < value);
             return true;
         }
@@ -232,10 +235,14 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     private bool ShouldYieldTo(PresentationPacket selected, PresentationPacket moved) =>
         _inertiaBridge is { } inertia
             ? ReferenceEquals(selected.DrawEligibility?.Handoff, inertia)
-            : selected.Stamp.Revision > _boundary && (IsCompletion(selected) || IsAligned(selected, moved));
+            : IsCompletion(selected) || CanReplace(selected) && IsAligned(selected, moved);
+
+    // The exact final frame may already have been selected before the press.
+    private bool CanReplace(PresentationPacket selected) =>
+        selected.Stamp.Revision > _boundary || selected.Stamp == selectedFinalStamp;
 
     private bool IsCompletion(PresentationPacket selected) =>
-        selected.Stamp.Revision > _boundary && _latestInput is { } sequence && selected.CompleteFrameInput == sequence;
+        CanReplace(selected) && _latestInput is { } sequence && selected.CompleteFrameInput == sequence;
 
     private static bool IsAligned(PresentationPacket selected, PresentationPacket moved)
     {
@@ -262,13 +269,17 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
         }
     }
 
-    internal bool ReplacedAfterDraw(PresentationPacket replacement)
+    internal bool ReplacedAfterDraw(PresentationPacket replacement, bool wholeViewport)
     {
         lock (_gate)
         {
-            if (_inertiaBridge is { } inertia
-                ? !ReferenceEquals(replacement.DrawEligibility?.Handoff, inertia)
-                : !IsCompletion(replacement)) return false;
+            if (HoldsNaturalRelease && !wholeViewport) return false;
+            var replaced = _inertiaBridge is { } inertia
+                ? ReferenceEquals(replacement.DrawEligibility?.Handoff, inertia)
+                : IsCompletion(replacement)
+                    || HoldsNaturalRelease && CanReplace(replacement) && !replacement.VisualOnly
+                        && packet.MoveInertiaImage(_center) is { } moved && IsAligned(replacement, moved);
+            if (!replaced) return false;
             End();
             return true;
         }
@@ -914,7 +925,8 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         // never an ordinary packet: take the existing fallback instead.
         if (hold is null && packet.HoldProvisionalStaysInGeneration) return DrawHandoff();
         var drewMap = false;
-        var replacedMap = false;
+        bool wholeViewport;
+        bool replacedMap;
         using (var lease = packet.Images.TryAcquire())
         {
             if (lease is null) return DrawHandoff();
@@ -937,7 +949,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             else DrawSelectedPacket(lease);
             KeepTouchDraw(packet, lease);
             // A dirty-clip redraw is not a whole replacement of the held map.
-            var wholeViewport = CoversHitViewport(canvas, hitClip) && !lease.Value.IsBackgroundOnly;
+            wholeViewport = CoversHitViewport(canvas, hitClip) && !lease.Value.IsBackgroundOnly;
             replacedMap = wholeViewport && lease.Value.Scene is null;
             if (wholeViewport && packet.CoversMap(lease.Value)) MarkWholeDraw(packet);
         }
@@ -945,7 +957,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         RecordHitDraw(epoch, packet.Stamp, capture
             ? known ?? new DisplayedMapHitEvidence(epoch, packet.Stamp, packet.Viewport, hitClip, drawnOverlays!.AsReadOnly())
             : null, retainSamePacket, drawnPacket: packet);
-        if (drewMap && pressHold!.ReplacedAfterDraw(packet))
+        if (drewMap && pressHold!.ReplacedAfterDraw(packet, wholeViewport))
             Interlocked.CompareExchange(ref _pressHold, null, pressHold);
         if (!packet.VisualOnly && packet.Stamp.Revision > _postedRevision)
         {

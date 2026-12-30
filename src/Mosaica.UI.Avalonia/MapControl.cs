@@ -805,6 +805,9 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             if (!syntheticAfterTouch && !stoppedInertia && point.Properties.IsLeftButtonPressed
                 && !point.Properties.IsBarrelButtonPressed && !point.Properties.IsEraser && !point.Properties.IsInverted)
                 _clickPress = BeginMapClick(e.Pointer, point.Position);
+            if (!syntheticAfterTouch && !stoppedInertia && e.Pointer.Type == PointerType.Mouse
+                && point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && e.ClickCount != 2)
+                HoldNaturalReleaseForPress();
             _compositionHandler?.PressHold?.Activate(_compositionSelection?.Current.Stamp.Revision ?? 0);
             BeginPointerPan(e.Pointer, point.Position);
             e.Pointer.Capture(this);
@@ -819,9 +822,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _inputInteraction.AdvancePanEpoch();
         ClearPendingPanCenter();
         PreserveReadyImageForSinglePan();
-        // Without an accepted snapshot there are no old pixels to preserve;
-        // a no-op click must not cancel the only Single building the first image.
-        InvalidatePanBufferGeneration(preserveSingle: _adapterAcceptedSnapshot is null);
+        // A click on the natural release must let its final frame finish.
+        // Without any accepted snapshot, preserve the Single building the first image.
+        if (_compositionHandler?.PressHold is not { HoldsNaturalRelease: true })
+            InvalidatePanBufferGeneration(preserveSingle: _adapterAcceptedSnapshot is null);
         _presentationAdapter?.ClearDrawnMappingForPan();
         _panPreviewMovementDisabled = !TryPrepareRetainedPreviewForPress();
         _inputInteraction.ActivatePan();
@@ -872,7 +876,12 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             e.Handled = true;
             return;
         }
-        if (current != _previousPointer) ClearInertiaRelease();
+        if (current != _previousPointer)
+        {
+            if (_compositionHandler?.PressHold is { HoldsNaturalRelease: true, HasMoved: false })
+                InvalidatePanBufferGeneration(preserveSingle: true);
+            ClearInertiaRelease();
+        }
         RecordPanInertiaSample(e.Pointer, current, unchecked((uint)e.Timestamp));
         var viewport = GetInputViewport();
         var requestedCenter = MapInputInteraction.DragCenter(
@@ -1563,7 +1572,10 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _clickPress = null;
         var resumedRelease = ordinaryRelease ? _resumedDrag : null;
         EndResumedDrag(keepPreview: ordinaryRelease);
-        if (!ordinaryRelease || _compositionHandler?.PressHold is { HasMoved: false }) ClearPressPresentationHold();
+        var stationaryNaturalRelease = ordinaryRelease
+            && _compositionHandler?.PressHold is { HasMoved: false, HoldsNaturalRelease: true };
+        if (!ordinaryRelease || !stationaryNaturalRelease && _compositionHandler?.PressHold is { HasMoved: false })
+            ClearPressPresentationHold();
         CancelDoubleClickCandidate();
         if (EndPanInertia(commit: false)) return;
         if (!ordinaryRelease) ClearInertiaRelease();
@@ -1572,15 +1584,16 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         ClearPendingPanCenter();
         // Ending a pan changes acquisition rights, not necessarily the final
         // Single's immutable rendering inputs. Request outcome decides that.
-        InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed,
-            preserveReleasePresentation: ordinaryRelease);
+        if (!stationaryNaturalRelease)
+            InvalidatePanBufferGeneration(preserveSingle: _isPanning && !_disposed,
+                preserveReleasePresentation: ordinaryRelease);
         var finalInputCenter = _panInputCenter;
         var hadPreview = _panPreviewImage is not null && !_panPreviewMovementDisabled;
         // A press can rebase the retained marker raster without moving the
         // camera. Keep that raster on a click without submitting its center.
         var stationaryMarkerRelease = hadPreview && ordinaryRelease && finalInputCenter is null && _panPreviewCenter is not null
             && _panPreviewImage?.InputSnapshot?.Overlays.Count > 0;
-        if (hadPreview && !stationaryMarkerRelease)
+        if (hadPreview && !stationaryMarkerRelease && !stationaryNaturalRelease)
         {
             if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
@@ -1613,7 +1626,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _inputInteraction.EndPan();
         _panFinalFramePending = hadPreview && _panPreviewImage is not null;
         _panFinalCamera = new MapCamera(
-            stationaryMarkerRelease ? Center : finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
+            stationaryMarkerRelease || stationaryNaturalRelease ? Center : finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
         // A round trip can release at the stopped camera without issuing a new frame.
         // RetryAcquisition checks the full request key before advancing the sequence.
         if (resumedRelease?.DiscardedRequest is { } discarded
@@ -1629,7 +1642,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             pointer.Capture(null);
         }
-        if (stationaryMarkerRelease) RequestInvalidate();
+        if (stationaryMarkerRelease || stationaryNaturalRelease) RequestInvalidate();
     }
 
     internal void ResetWheelInput()

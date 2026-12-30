@@ -97,11 +97,32 @@ public sealed partial class MapControl
 
     private void HoldInertiaForPress(PanInertiaRun run, InertiaDrawn? drawn)
     {
+        if (drawn is not null && CanShowInertiaPreview(run))
+            HoldInertiaPacketForPress(drawn.Packet, run.Snapshot);
+    }
+
+    private void HoldNaturalReleaseForPress()
+    {
+        if (_compositionHandler is not { } handler || CompatibleInertiaRelease() is not { NaturalEnd: true } release
+            || release.Camera.Zoom != Zoom || release.Adapter.SnapshotForTesting?.Camera.Zoom != release.Camera.Zoom) return;
+        // An admitted final frame may have drawn before its UI notification.
+        PresentationStamp? selectedFinalStamp = null;
+        if (_compositionPacket is { Overlay: { } snapshot } selected && IsInertiaFinalFrame(release, snapshot))
+        {
+            if (handler.LastWholeDrawStamp == selected.Stamp) return;
+            if (selected.CompleteFrameInput == release.Sequence) selectedFinalStamp = selected.Stamp;
+        }
+        HoldInertiaPacketForPress(release.DisplayPacket(), release.Before, release.Sequence, selectedFinalStamp);
+    }
+
+    private void HoldInertiaPacketForPress(PresentationPacket? packet, MapSnapshot basis,
+        ulong? naturalReleaseInput = null, PresentationStamp? selectedFinalStamp = null)
+    {
         if (_compositionHandler is not { } handler || DirectAdapterFramesForTesting
-            || drawn is null || !CanShowInertiaPreview(run) || drawn.Packet.Images.TryAcquire() is not { } lease) return;
-        if (!drawn.Packet.CoversMap(lease.Value)) { lease.Dispose(); return; }
+            || packet?.Images.TryAcquire() is not { } lease) return;
+        if (!packet.CoversMap(lease.Value)) { lease.Dispose(); return; }
         var images = PresentationImages.Borrow(lease);
-        handler.SetPressHold(new(drawn.Packet with { Images = new(images) }, images, run.Snapshot));
+        handler.SetPressHold(new(packet with { Images = new(images) }, images, basis, naturalReleaseInput, selectedFinalStamp));
     }
 
     private void ClearPressPresentationHold() => _compositionHandler?.SetPressHold(null);

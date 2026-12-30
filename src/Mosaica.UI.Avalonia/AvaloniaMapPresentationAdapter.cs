@@ -435,28 +435,33 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     private bool TryGetImageTargetLocked(MapSnapshot? accepted, Size visible, out MapSnapshot? target,
-        bool compositionWheel = false)
+        bool compositionWheel = false, bool forDragContinuation = false)
     {
         target = _imageAppliedSnapshot;
-        return !(_disposed || _unavailable || !_attached || _stopped
-                || _imageInputState != ImageInputState.Changed
-                || _imageInputResult is not { } result || result.InputSequence != _inputSequence
-                || target is null || !ReferenceEquals(target, _snapshot)
-                || !ImageOriginMatches(target, result) || accepted is null
-                || !ReferenceEquals(accepted.Content, target.Content)
-                || (compositionWheel ? !ReferenceEquals(accepted.Overlays, target.Overlays)
-                    : accepted.Overlays.Count != 0 || target.Overlays.Count != 0)
-                || accepted.Viewport != target.Viewport
-                || !accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
-                || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height);
+        if (_disposed || _unavailable || !_attached || _stopped
+            || _imageInputState != ImageInputState.Changed
+            || _imageInputResult is not { } result || result.InputSequence != _inputSequence
+            || target is null || !ReferenceEquals(target, _snapshot)
+            || !ImageOriginMatches(target, result) || accepted is null
+            || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height)
+            return false;
+        if (forDragContinuation) return MapControl.SamePreviewInputs(accepted, target);
+        return ReferenceEquals(accepted.Content, target.Content)
+            && (compositionWheel ? ReferenceEquals(accepted.Overlays, target.Overlays)
+                : accepted.Overlays.Count == 0 && target.Overlays.Count == 0)
+            && accepted.Viewport == target.Viewport
+            && accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds);
     }
 
     internal ReadyPreviewDisplay? TryGetPreviewDisplay(PanPreviewImage preview, MapSnapshot? accepted, Size visible,
-        LngLat? visualCenter)
+        LngLat? visualCenter, bool forDragContinuation = false)
     {
         lock (_gate)
         {
-            if (!TryGetImageTargetLocked(accepted, visible, out var target) || !preview.IsDisplayEligible) return null;
+            if (!TryGetImageTargetLocked(accepted, visible, out var target, forDragContinuation: forDragContinuation)
+                || !preview.IsDisplayEligible) return null;
+            if (forDragContinuation && target!.Overlays.Count != 0 && preview.Viewport.Camera.Zoom != target.Camera.Zoom)
+                return null; // Scaling the raster would also scale its baked markers.
             var viewport = CreateViewport(target!.Camera, target.Viewport);
             // Pixels keep their captured world origin. The target camera already
             // includes the pan, so replacing this origin with visualCenter would
@@ -3294,8 +3299,12 @@ public sealed partial class MapControl
                 : null;
             using var reference = lifetime.TryAcquirePresentationReference();
             if (reference is null) return PanPreviewCaptureResult.Deferred;
+            var accepted = _adapterAcceptedSnapshot;
+            if (accepted is not null && _presentationAdapter?.SnapshotForTesting is { } current
+                && !SamePreviewInputs(accepted, current))
+                return PanPreviewCaptureResult.Deferred;
             InvalidatePanBufferGeneration();
-            var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, _adapterAcceptedSnapshot, Bounds.Size);
+            var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, accepted, Bounds.Size);
             if (display is not null)
             {
                 captured = PanPreviewImage.CaptureDisplayed(display, traceContext);
@@ -3308,8 +3317,8 @@ public sealed partial class MapControl
             {
                 // Never turn a pending scaled presentation back into an
                 // unscaled capture merely because its ready gate is closed.
-                if (_adapterAcceptedSnapshot is not { } accepted || accepted.Camera.Center != Center
-                    || accepted.Camera.Zoom != Zoom) return PanPreviewCaptureResult.Deferred;
+                if (accepted is null || accepted.Camera.Center != Center || accepted.Camera.Zoom != Zoom)
+                    return PanPreviewCaptureResult.Deferred;
                 captured = PanPreviewImage.TryCaptureReady(reference, accepted, traceContext);
                 if (captured is null)
                 {
@@ -3528,7 +3537,14 @@ public sealed partial class MapControl
     private bool TryPrepareRetainedPreviewForPress()
     {
         if (_panPreviewImage is not { } preview || _panPreviewCandidateIdentity is not null) return true;
-        var display = _presentationAdapter?.TryGetPreviewDisplay(preview, _adapterAcceptedSnapshot, Bounds.Size, _panPreviewVisualCenter);
+        if (preview.InputSnapshot is { } basis && _presentationAdapter?.SnapshotForTesting is { } current
+            && !SamePreviewInputs(basis, current))
+        {
+            ClearPanPreview(preserveSingle: true);
+            return true;
+        }
+        var display = _presentationAdapter?.TryGetPreviewDisplay(preview, _adapterAcceptedSnapshot, Bounds.Size,
+            _panPreviewVisualCenter, forDragContinuation: true);
         if (display is null) return preview.Viewport.Camera.Zoom == Zoom
             && (_panPreviewVisualCenter ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld)) == Center;
         if (preview.Viewport.Camera.Zoom == display.Target.Camera.Zoom

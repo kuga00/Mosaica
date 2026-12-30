@@ -37,7 +37,9 @@ public sealed partial class MapControl
         var borrowed = hold.BorrowDragPreview(_separatedImageBudget, (drawn, source) =>
         {
             var size = new SizeD(Bounds.Width, Bounds.Height);
-            if (drawn.Overlay is not null || drawn.Position.Zoom != Zoom || drawn.Position.LogicalSize != size
+            if ((source.InputSnapshot ?? drawn.InputSnapshot ?? drawn.Overlay) is not { } basis
+                || !SamePreviewInputs(basis, snapshot)
+                || drawn.Position.Zoom != Zoom || drawn.Position.LogicalSize != size
                 || drawn.Position.DeviceScale != GetRenderScaling() || source.Viewport.Camera.Zoom != Zoom
                 || source.Viewport.Metrics.DeviceScale != GetRenderScaling()
                 || source.Viewport.Metrics.LogicalSize.Width < size.Width || source.Viewport.Metrics.LogicalSize.Height < size.Height

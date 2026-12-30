@@ -1576,7 +1576,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             preserveReleasePresentation: ordinaryRelease);
         var finalInputCenter = _panInputCenter;
         var hadPreview = _panPreviewImage is not null && !_panPreviewMovementDisabled;
-        if (hadPreview)
+        // A press can rebase the retained marker raster without moving the
+        // camera. Keep that raster on a click without submitting its center.
+        var stationaryMarkerRelease = hadPreview && ordinaryRelease && finalInputCenter is null && _panPreviewCenter is not null
+            && _panPreviewImage?.InputSnapshot?.Overlays.Count > 0;
+        if (hadPreview && !stationaryMarkerRelease)
         {
             if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
@@ -1608,7 +1612,8 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var pointer = _activePointer;
         _inputInteraction.EndPan();
         _panFinalFramePending = hadPreview && _panPreviewImage is not null;
-        _panFinalCamera = new MapCamera(finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
+        _panFinalCamera = new MapCamera(
+            stationaryMarkerRelease ? Center : finalInputCenter ?? _panPreviewCenter ?? Center, Zoom);
         // A round trip can release at the stopped camera without issuing a new frame.
         // RetryAcquisition checks the full request key before advancing the sequence.
         if (resumedRelease?.DiscardedRequest is { } discarded
@@ -1624,6 +1629,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         {
             pointer.Capture(null);
         }
+        if (stationaryMarkerRelease) RequestInvalidate();
     }
 
     internal void ResetWheelInput()
@@ -1704,12 +1710,16 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         var prior = _panReleaseSnapshot;
         if (prior is not null && snapshot.IsRunning && snapshot.Camera == _panReleaseCamera
-            && snapshot.Viewport == prior.Viewport && ReferenceEquals(snapshot.Content, prior.Content)
-            && ReferenceEquals(snapshot.Overlays, prior.Overlays)
-            && snapshot.VisibleSourceIds.SequenceEqual(prior.VisibleSourceIds)) return;
+            && SamePreviewInputs(prior, snapshot)) return;
         if (prior is not null)
         {
             ClearPanPreview();
+            return;
+        }
+        if (_isPanning && _panPreviewImage?.InputSnapshot is { } basis && !SamePreviewInputs(basis, snapshot))
+        {
+            ClearPanPreview(preserveSingle: true);
+            _panPreviewCaptureAttempted = false;
             return;
         }
         RetireTemporaryPanPreviewForNewRequest(snapshot);

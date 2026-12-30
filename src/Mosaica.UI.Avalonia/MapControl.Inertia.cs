@@ -255,7 +255,7 @@ public sealed partial class MapControl
         ReferenceEquals(_panInertia, run) && ReferenceEquals(_panInteractionEpoch, run.Epoch)
         && ReferenceEquals(_presentationAdapter, run.Adapter);
 
-    private static bool SamePreviewInputs(MapSnapshot baseline, MapSnapshot current) =>
+    internal static bool SamePreviewInputs(MapSnapshot baseline, MapSnapshot current) =>
         baseline.Viewport == current.Viewport && ReferenceEquals(baseline.Content, current.Content)
         && ReferenceEquals(baseline.Overlays, current.Overlays)
         && baseline.VisibleSourceIds.SequenceEqual(current.VisibleSourceIds);

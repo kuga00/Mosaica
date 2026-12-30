@@ -92,10 +92,11 @@ internal sealed class PanPreviewImage : IDisposable
         PanPreviewDisplayEligibility? displayEligibility = null,
         PanPreviewImage? pixelOwner = null,
         RetainedImageBudget.Reservation? imageReservation = null,
-        Rect? rasterBounds = null)
+        Rect? rasterBounds = null, MapSnapshot? inputSnapshot = null)
     {
         _image = image;
         Viewport = viewport;
+        InputSnapshot = inputSnapshot;
         TraceContext = traceContext;
         _displayEligibility = displayEligibility;
         _pixelOwner = pixelOwner;
@@ -108,6 +109,7 @@ internal sealed class PanPreviewImage : IDisposable
         new(image, viewport, traceContext: null);
 
     internal ViewportSnapshot Viewport { get; }
+    internal MapSnapshot? InputSnapshot { get; }
     internal Rect RasterBounds { get; }
     internal FrameTraceContext? TraceContext { get; }
     internal bool HasImage { get { lock (_gate) return _image is not null; } }
@@ -150,7 +152,8 @@ internal sealed class PanPreviewImage : IDisposable
         lock (_gate)
         {
             var image = _image ?? throw new ObjectDisposedException(nameof(PanPreviewImage));
-            var retained = new PanPreviewImage(image, Viewport, TraceContext, eligibility, this, rasterBounds: RasterBounds);
+            var retained = new PanPreviewImage(image, Viewport, TraceContext, eligibility, this,
+                rasterBounds: RasterBounds, inputSnapshot: InputSnapshot);
             checked { _references++; }
             return retained;
         }
@@ -244,7 +247,7 @@ internal sealed class PanPreviewImage : IDisposable
             viewport,
             traceContext,
             displayEligibility,
-            imageReservation: reservation);
+            imageReservation: reservation, inputSnapshot: snapshot);
         result = null;
         reservation = null;
         return preview;
@@ -296,7 +299,8 @@ internal sealed class PanPreviewImage : IDisposable
             }
             if (!display.Eligibility.IsEligible) throw new InvalidOperationException("The displayed image was revoked after capture.");
             reservation?.ReduceTo(pixels);
-            var result = new PanPreviewImage(image, output, traceContext, imageReservation: reservation, rasterBounds: rasterBounds);
+            var result = new PanPreviewImage(image, output, traceContext, imageReservation: reservation,
+                rasterBounds: rasterBounds, inputSnapshot: display.Snapshot);
             image = null; reservation = null;
             return result;
         }
@@ -336,7 +340,8 @@ internal sealed class PanPreviewImage : IDisposable
             if (!display.Eligibility.IsEligible || !IsDisplayEligible)
                 throw new InvalidOperationException("Transformed preview was revoked after capture.");
             reservation?.ReduceTo(pixels);
-            var captured = new PanPreviewImage(image, output, traceContext, imageReservation: reservation, rasterBounds: bounds);
+            var captured = new PanPreviewImage(image, output, traceContext, imageReservation: reservation,
+                rasterBounds: bounds, inputSnapshot: InputSnapshot);
             image = null; reservation = null;
             return captured;
         }
@@ -391,7 +396,8 @@ internal sealed class PanPreviewImage : IDisposable
         image = raster.Snapshot();
         }
         reservation?.ReduceTo(pixels);
-        var result = new PanPreviewImage(image, outputViewport, traceContext, imageReservation: reservation, rasterBounds: layout);
+        var result = new PanPreviewImage(image, outputViewport, traceContext, imageReservation: reservation,
+            rasterBounds: layout, inputSnapshot: previous.InputSnapshot);
         image = null; reservation = null;
         return result;
         }

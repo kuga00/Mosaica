@@ -3534,30 +3534,43 @@ public sealed partial class MapControl
         return new Point(moved.X - original.X, moved.Y - original.Y);
     }
 
-    private bool TryPrepareRetainedPreviewForPress()
+    private enum PressPreviewPreparation { Ready, Unavailable, Aborted }
+
+    private bool CanCaptureOrdinaryPressPreview()
     {
-        if (_panPreviewImage is not { } preview || _panPreviewCandidateIdentity is not null) return true;
+        if (_adapterAcceptedSnapshot is { } accepted && accepted.Camera.Center == Center && accepted.Camera.Zoom == Zoom)
+            return true;
+        // The ready-image path can also capture a transformed raster without markers.
+        using var reference = _adapterFrameOwner?.TryAcquirePresentationReference();
+        return reference is not null
+            && _presentationAdapter?.TryGetReadyImageDisplay(reference, _adapterAcceptedSnapshot, Bounds.Size) is not null;
+    }
+
+    private PressPreviewPreparation PrepareRetainedPreviewForPress()
+    {
+        if (_panPreviewImage is not { } preview || _panPreviewCandidateIdentity is not null) return PressPreviewPreparation.Ready;
         if (preview.InputSnapshot is { } basis && _presentationAdapter?.SnapshotForTesting is { } current
             && !SamePreviewInputs(basis, current))
         {
             ClearPanPreview(preserveSingle: true);
-            return true;
+            return PressPreviewPreparation.Ready;
         }
         var display = _presentationAdapter?.TryGetPreviewDisplay(preview, _adapterAcceptedSnapshot, Bounds.Size,
             _panPreviewVisualCenter, forDragContinuation: true);
         if (display is null) return preview.Viewport.Camera.Zoom == Zoom
-            && (_panPreviewVisualCenter ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld)) == Center;
+            && (_panPreviewVisualCenter ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld)) == Center
+            ? PressPreviewPreparation.Ready : PressPreviewPreparation.Unavailable;
         if (preview.Viewport.Camera.Zoom == display.Target.Camera.Zoom
             && (_panPreviewVisualCenter ?? WebMercator.Unproject(preview.Viewport.Camera.CenterWorld))
-                == WebMercator.Unproject(display.Target.Camera.CenterWorld)) return true;
-        if (!preview.TryAcquire()) return false;
+                == WebMercator.Unproject(display.Target.Camera.CenterWorld)) return PressPreviewPreparation.Ready;
+        if (!preview.TryAcquire()) return PressPreviewPreparation.Unavailable;
         PanPreviewImage? captured = null;
         try
         {
             captured = preview.CaptureTransformed(display, preview.TraceContext);
             AfterDisplayedPanCaptureForTesting?.Invoke(captured);
             if (!ReferenceEquals(preview, _panPreviewImage) || _disposed
-                || _presentationAdapter?.IsPreviewDisplayCurrent(display) != true) return false;
+                || _presentationAdapter?.IsPreviewDisplayCurrent(display) != true) return PressPreviewPreparation.Aborted;
             SetPanPreviewImage(captured);
             captured = null;
             _panPreviewVisualCenter = WebMercator.Unproject(_panPreviewImage.Viewport.Camera.CenterWorld);
@@ -3572,10 +3585,10 @@ public sealed partial class MapControl
             oldDisplayEligibility?.Invalidate();
             oldRetainedBase?.Dispose();
             preview.Dispose();
-            return true;
+            return PressPreviewPreparation.Ready;
         }
         catch (Exception exception) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(exception))
-        { _presentationAdapter?.RecordRenderStageFault(exception); return false; }
+        { _presentationAdapter?.RecordRenderStageFault(exception); return PressPreviewPreparation.Aborted; }
         finally { captured?.Dispose(); preview.Dispose(); }
     }
 
@@ -4450,8 +4463,9 @@ public sealed partial class MapControl
         if (_presentationMode != MapPresentationMode.AdapterLive)
             return new ViewportSnapshot(CreateCamera(Center, Zoom),
                 new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
+        var dragCenter = _isPanning ? _panInputCenter ?? _compositionHandler?.PressHold?.VisiblePictureDragCamera?.Center : null;
         return new ViewportSnapshot(
-            CreateCamera((_isPanning ? _panInputCenter : null)
+            CreateCamera(dragCenter
                 ?? (_panPreviewMovementDisabled ? null : _panPreviewCenter) ?? Center, Zoom),
             new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
     }

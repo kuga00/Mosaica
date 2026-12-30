@@ -120,7 +120,9 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     private readonly HashSet<ulong> _ownedInputs = [];
     internal MapSnapshot Basis { get; } = basis;
     internal bool HoldsNaturalRelease => _naturalReleaseInput.HasValue;
+    internal bool HoldsVisiblePicture { get; init; }
     internal bool HasMoved { get { lock (_gate) return _requestedCamera is not null; } }
+    internal MapCamera? VisiblePictureDragCamera { get { lock (_gate) return HoldsVisiblePicture ? _requestedCamera : null; } }
 
     internal PresentationPacket? BorrowForTouch(Func<PresentationPacket, PresentationPacket?> borrow)
     {
@@ -235,7 +237,7 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     private bool ShouldYieldTo(PresentationPacket selected, PresentationPacket moved) =>
         _inertiaBridge is { } inertia
             ? ReferenceEquals(selected.DrawEligibility?.Handoff, inertia)
-            : IsCompletion(selected) || CanReplace(selected) && IsAligned(selected, moved);
+            : IsCompletion(selected) || !HoldsVisiblePicture && CanReplace(selected) && IsAligned(selected, moved);
 
     // The exact final frame may already have been selected before the press.
     private bool CanReplace(PresentationPacket selected) =>
@@ -264,7 +266,12 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
             if (_images is null || packet.MoveInertiaImage(_center) is not { } moved
                 || (selected is not null && ShouldYieldTo(selected, moved))
                 || !moved.CoversMap(_images) || moved.Images.TryAcquire() is not { } lease) return false;
-            using (lease) PresentationRenderer.Render(moved, lease, canvas);
+            using (lease)
+            {
+                if (HoldsVisiblePicture && moved.Overlay is not null)
+                    moved = moved with { OverlayPlan = PresentationPacket.PrepareOverlay(moved.Overlay, moved.Viewport) };
+                PresentationRenderer.Render(moved, lease, canvas);
+            }
             return true;
         }
     }
@@ -273,7 +280,7 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
     {
         lock (_gate)
         {
-            if (HoldsNaturalRelease && !wholeViewport) return false;
+            if ((HoldsNaturalRelease || HoldsVisiblePicture) && !wholeViewport) return false;
             var replaced = _inertiaBridge is { } inertia
                 ? ReferenceEquals(replacement.DrawEligibility?.Handoff, inertia)
                 : IsCompletion(replacement)
@@ -319,6 +326,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     // drawn only as pixels: never hit, load or formal drawn evidence.
     private readonly object _standInGate = new();
     private PresentationPacket? _standIn;
+    private (PresentationStamp Stamp, bool StandIn)? _lastPictureDraw;
     private PresentationPacket? _reserved;
     private PanPreviewDisplayEligibility? _reservedGate;
     private long _reservedToken;
@@ -343,6 +351,21 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     internal bool HasStandIn => _hasStandIn;
     internal PresentationHoldTarget? HoldTarget { get { lock (_standInGate) return _holdTarget; } }
     internal PresentationPacket? StandInForTesting { get { lock (_standInGate) return _standIn; } }
+
+    internal (PresentationPacket? Packet, PresentationLifetime<PresentationImages>.Lease? Lease)
+        BorrowVisiblePicture(PresentationPacket? pending)
+    {
+        lock (_standInGate)
+        {
+            if (_holdTarget is not null && _standIn is { } held && _lastPictureDraw == (held.Stamp, true)
+                && held.Images.TryAcquire() is { } heldLease)
+                return (held, heldLease);
+            if (_selected is { } selected && _lastPictureDraw == (selected.Stamp, false)
+                && selected.Images.TryAcquire() is { } selectedLease)
+                return (selected, selectedLease);
+        }
+        return (pending, pending?.Images.TryAcquire());
+    }
     // Posted on the UI thread when a hold generation ends in the compositor.
     internal Action<long>? OnHoldReleased { get; set; }
 
@@ -670,17 +693,21 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             ? MoveMapOnlyCovering(standIn, lease.Value, center, zoom) ?? standIn
             : standIn;
         PresentationRenderer.Render(draw, lease, canvas);
+        // Keep the source packet: the press places it at the current camera
+        // and projects its separate overlays from there.
+        lock (_standInGate) _lastPictureDraw = hold is not null ? (standIn.Stamp, true) : null;
         ClearHitForHeldDraw();
         return true;
     }
 
-    // Composition thread only. A selected packet that drew over the whole
-    // viewport supersedes a wheel handoff reservation.
-    private void MarkWholeDraw(PresentationPacket packet)
+    // A selected map drawn over the whole viewport supersedes a wheel handoff reservation.
+    private void MarkSelectedDraw(PresentationPacket packet, bool wholeMap)
     {
         PresentationPacket? retire;
         lock (_standInGate)
         {
+            _lastPictureDraw = (packet.Stamp, false);
+            if (!wholeMap) return;
             _lastWholeDraw = packet.Stamp;
             retire = _reserved;
             _reserved = null;
@@ -951,7 +978,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             // A dirty-clip redraw is not a whole replacement of the held map.
             wholeViewport = CoversHitViewport(canvas, hitClip) && !lease.Value.IsBackgroundOnly;
             replacedMap = wholeViewport && lease.Value.Scene is null;
-            if (wholeViewport && packet.CoversMap(lease.Value)) MarkWholeDraw(packet);
+            MarkSelectedDraw(packet, wholeViewport && packet.CoversMap(lease.Value));
         }
         if (qualified && replacedMap) ReleaseHold(hold!);
         RecordHitDraw(epoch, packet.Stamp, capture

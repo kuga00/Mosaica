@@ -94,13 +94,50 @@ public sealed partial class MapControl
             || packet.Position.DeviceScale != GetRenderScaling()
             || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot)
             || packet.Images.TryAcquire() is not { } lease) return null;
-        if (!packet.CoversMap(lease.Value)
-            || (lease.Value.SourcePreview is { } preview && !preview.TryAccountSharedPixels(_separatedImageBudget)))
+        if (!CanBorrowMapPixels(packet, lease.Value))
         {
             lease.Dispose();
             return null;
         }
         return packet with { Images = new(PresentationImages.Borrow(lease)), RecordInertiaDrawn = null };
+    }
+
+    private bool CanBorrowMapPixels(PresentationPacket packet, PresentationImages images) =>
+        packet.CoversMap(images)
+        && (images.SourcePreview is not { } preview || preview.TryAccountSharedPixels(_separatedImageBudget));
+
+    private PressPresentationHold? BorrowVisiblePictureForPress(PresentationPacket packet,
+        PresentationLifetime<PresentationImages>.Lease lease)
+    {
+        if (packet.HoldProvisionalStaysInGeneration
+            || _presentationAdapter is not { } adapter || adapter.SnapshotForTesting is not { IsRunning: true } snapshot
+            || snapshot.Viewport != TouchViewport()
+            || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
+            || packet.Position.DeviceScale != GetRenderScaling()
+            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot))
+            return null;
+        var target = MapInputInteraction.SnapshotViewport(snapshot);
+        if (lease.Value.IsBackgroundOnly || !TryGetTouchTransform(packet, lease.Value, target, out var source, out var area)
+            || !CanBorrowMapPixels(packet, lease.Value)) return null;
+        var reference = lease.Duplicate();
+        try
+        {
+            var images = PresentationImages.Borrow(reference);
+            // A new visual-only packet carries pixels and their drawing parameters.
+            // The selection's tickets, eligibility, and wheel/hold state belong to its original draw.
+            var held = new PresentationPacket(packet.Stamp, new(images), source,
+                new(area.X, area.Y, area.Width, area.Height), target, packet.Overlay, packet.Attribution,
+                new(target.Camera.CenterWorld, target.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale))
+            {
+                VisualOnly = true,
+                InputSnapshot = snapshot,
+                ShowLabels = packet.ShowLabels,
+                MarkerImages = packet.MarkerImages,
+                InertiaBackground = packet.InertiaBackground,
+            };
+            return new(held, images, snapshot) { HoldsVisiblePicture = true };
+        }
+        catch { reference.Dispose(); throw; }
     }
 
     private static bool TryGetTouchTransform(PresentationPacket packet, PresentationImages images, ViewportSnapshot target,

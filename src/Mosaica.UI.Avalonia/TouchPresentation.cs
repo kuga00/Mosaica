@@ -108,7 +108,7 @@ public sealed partial class MapControl
     {
         source = packet.Source;
         area = default;
-        if (images.Scene is not null || (packet.InputSnapshot ?? packet.Overlay)?.Overlays.Count != 0
+        if (images.Scene is not null
             || !RetainedImageTransform.TryCreate(packet.Viewport, target, out var transform, allowExtendedZoom: true)) return false;
         var image = images.Geometry;
         var full = new PresentationRect(0, 0, image.Width, image.Height);
@@ -431,7 +431,8 @@ public sealed partial class MapControl
             if (!display.CarryingCapacityResize && TryGetTouchTransform(raster, lease.Value, target, out var source, out var area))
             {
                 SendCompositionPacket(PresentationImages.Borrow(lease), raster, source,
-                    new(area.X, area.Y, area.Width, area.Height), target, null, display.Snapshot.Attribution,
+                    new(area.X, area.Y, area.Width, area.Height), target,
+                    raster.Overlay is { Overlays.Count: > 0 } ? display.Snapshot : null, display.Snapshot.Attribution,
                     new(target.Camera.CenterWorld, target.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale),
                     showLabels: raster.ShowLabels, inputSnapshot: display.Snapshot, drawEligibility: display.Eligibility, visualOnly: true);
                 return;

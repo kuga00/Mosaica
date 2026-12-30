@@ -25,6 +25,40 @@ public sealed class MapOverlayClickTests
     private static readonly Point Center = new(200, 150);
 
     [Trait("Category", "E2E")]
+    [Fact]
+    public Task TouchPreviewWithMarkerClearsPreviouslyDrawnHitEvidence() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 2 };
+            var window = WindowFor(map);
+            var model = map.Map;
+            var messages = new List<PresentationMessage>();
+            try
+            {
+                model.AddOverlay(Pin("pin"));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => Ids(model).SequenceEqual(["pin"]));
+                var handler = map.CompositionHandlerForTesting!;
+                Assert.NotNull(handler.HitEvidence);
+                map.StyleEntryAdapterForTesting!.AllowFrameCandidateAcquisitionForTesting = static () => false;
+                map.PresentationMessageSinkForTesting = messages.Add;
+                var finger = new Pointer(101, PointerType.Touch, true);
+                var moved = new Point(240, 150);
+                Press(map, window, finger, Center);
+                Move(map, window, finger, moved);
+                await Pump(window, () => messages.Any(m => m.Packet is { VisualOnly: true, Overlay.Overlays.Count: 1 }));
+                foreach (var message in messages) handler.Apply(message);
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+                Assert.True(handler.Render(surface.Canvas));
+                Assert.Null(handler.HitEvidence);
+                Assert.Empty(Ids(model, moved.X, moved.Y));
+                Release(map, window, finger, moved);
+            }
+            finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
     [Theory]
     [InlineData("overlay")]
     [InlineData("content")]

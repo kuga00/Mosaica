@@ -55,8 +55,12 @@ public sealed partial class MapControl
         if (hadViewport) _compositionHandler?.InvalidateHitEvidence();
     }
 
-    private void OnHitScalingChanged(object? sender, EventArgs e) =>
-        ObserveHitViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+    private void OnHitScalingChanged(object? sender, EventArgs e)
+    {
+        var metrics = new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
+        RetireIncompatibleLateSingles(_presentationAdapter?.SnapshotForPanRelease, metrics);
+        ObserveHitViewport(metrics.LogicalSize, metrics.DeviceScale);
+    }
 
     private void DetachHitScaling()
     {

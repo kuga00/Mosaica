@@ -340,6 +340,57 @@ public sealed partial class PresentationHandlerTests
         Assert.Equal(expectedBitmap.Pixels, actualBitmap.Pixels);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task LateSingleInvalidatedBeforePaintFallsBack(bool changeInputs) =>
+        Stage1AcceptanceTests.RunOnUiThread(() =>
+        {
+            var packet = Packet(1, MapA, OverlayA);
+            var handler = new PresentationHandler(_ => { });
+            handler.SetLateSingle(new(packet, (1, 1)), packet.Viewport);
+            handler.BeforeLateSingleDrawForTesting = () =>
+            {
+                if (changeInputs)
+                {
+                    var prior = packet.Overlay!;
+                    var changed = new MapSnapshot(prior.Revision + 1, true, prior.Camera, prior.Viewport,
+                        prior.Content, prior.VisibleSourceIds, prior.Attribution);
+                    Assert.True(handler.RetireIncompatibleLateSingle(changed, packet.Viewport.Metrics));
+                }
+                else Assert.True(handler.UpdateLateSingleTarget(null));
+            };
+            try { AssertBlank(handler); }
+            finally { handler.SetLateSingle(null); }
+            return Task.CompletedTask;
+        });
+
+    [Fact]
+    public Task LateSingleTargetMovedBeforePaintDrawsAtComputedPosition() =>
+        Stage1AcceptanceTests.RunOnUiThread(() =>
+        {
+            var packet = Packet(1, MapA, OverlayA);
+            var handler = new PresentationHandler(_ => { });
+            handler.SetLateSingle(new(packet, (1, 1)), packet.Viewport);
+            var moved = new ViewportSnapshot(new CameraState(new WorldXY(300, 0), Position.Zoom, 0, Insets.Zero),
+                packet.Viewport.Metrics);
+            using var expected = new SKBitmap(64, 64);
+            using var actual = new SKBitmap(64, 64);
+            using var expectedCanvas = new SKCanvas(expected);
+            using var actualCanvas = new SKCanvas(actual);
+            try
+            {
+                expectedCanvas.Clear(SKColors.White);
+                actualCanvas.Clear(SKColors.White);
+                Assert.True(handler.Render(expectedCanvas));
+                handler.BeforeLateSingleDrawForTesting = () => Assert.True(handler.UpdateLateSingleTarget(moved));
+                Assert.True(handler.Render(actualCanvas));
+                Assert.Equal(expected.Pixels, actual.Pixels);
+            }
+            finally { handler.SetLateSingle(null); }
+            return Task.CompletedTask;
+        });
+
     private static void AssertBlank(PresentationHandler handler)
     {
         using var surface = SKSurface.Create(new SKImageInfo(64, 64))!;

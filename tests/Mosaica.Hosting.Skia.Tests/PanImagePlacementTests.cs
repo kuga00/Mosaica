@@ -100,6 +100,15 @@ public sealed class PanImagePlacementTests
         Assert.Equal(BitConverter.DoubleToInt64Bits(expected.Latitude), BitConverter.DoubleToInt64Bits(actual.Latitude));
     }
 
+    [Theory]
+    [InlineData(100, 0, 40, 80, 0)]
+    [InlineData(-20, 25, 70, 100, 0.375)]
+    [InlineData(-20, -15, 150, 150, 1)]
+    public void CoveredViewportFraction(double x, double y, double width, double height, double expected)
+    {
+        Assert.Equal(expected, PanImagePlacement.ViewportCoverage(x, y, width, height, new SizeD(100, 100)));
+    }
+
     private static ViewportSnapshot Viewport(double longitude, double latitude, double zoom,
         double width, double height, double scale) => new(
             new CameraState(WebMercator.Project(new LngLat(longitude, latitude)), zoom, 0, Insets.Zero),

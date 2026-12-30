@@ -374,7 +374,8 @@ public sealed partial class MapControl
                 return AdoptAdapterFrame(context, work.Candidate, CreateFrameTraceContext(work.Candidate.Identity), work, touchOnly: true);
             if (work.Ready && IsCurrentTouchCandidate(display, work.Candidate) && _singlePendingInput is not null)
             { RenderTouchRaster(display); return true; }
-            FinishSeparatedFrame(work);
+            if (work.Ready && !IsSeparatedWorkCurrent(work)) RetireObsoleteReadyFrame(work);
+            else FinishSeparatedFrame(work);
             RetryConsumedTouchRequest(display, work.Candidate.Identity);
         }
         if (_pairCapacityCandidate is not null && TryResumeCapacityCandidate(context, touchOnly: true))

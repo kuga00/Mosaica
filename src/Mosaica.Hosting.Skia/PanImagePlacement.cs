@@ -29,6 +29,14 @@ internal static class PanImagePlacement
     internal static bool OverlapsViewport(double x, double y, double width, double height, SizeD viewport) =>
         x < viewport.Width && y < viewport.Height && x + width > 0 && y + height > 0;
 
+    internal static double ViewportCoverage(double x, double y, double width, double height, SizeD viewport)
+    {
+        if (!(viewport.Width > 0 && viewport.Height > 0)) return 0;
+        var overlapWidth = Math.Max(0, Math.Min(x + width, viewport.Width) - Math.Max(x, 0));
+        var overlapHeight = Math.Max(0, Math.Min(y + height, viewport.Height) - Math.Max(y, 0));
+        return (overlapWidth / viewport.Width) * (overlapHeight / viewport.Height);
+    }
+
     private static ScreenPoint ProjectNearestCenter(WorldXY center, ViewportSnapshot target)
     {
         var projector = new ScreenProjector(target);

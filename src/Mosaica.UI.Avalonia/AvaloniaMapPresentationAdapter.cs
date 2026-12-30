@@ -2442,6 +2442,7 @@ public sealed partial class MapControl
     private bool TryRenderPresentationAdapter(DrawingContext context)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive) return false;
+        RefreshLateSingleTarget();
         if (TryRenderTouchPresentation(context)) return true;
         DrainPanWork();
         DrainTemporaryPreview();
@@ -2516,7 +2517,7 @@ public sealed partial class MapControl
             if (_singlePendingInput is not null)
             { RenderRetainedOrPanPreview(context); return true; }
             if (!IsSeparatedWorkCurrent(held))
-            { _readySingleWork = null; FinishSeparatedFrame(held); }
+                RetireObsoleteReadyFrame(held);
             else if (!_isPanning)
             {
                 return AdoptAdapterFrame(context, held.Candidate, CreateFrameTraceContext(held.Candidate.Identity), held);
@@ -2543,7 +2544,7 @@ public sealed partial class MapControl
                 var trace = CreateFrameTraceContext(separated.Candidate.Identity);
                 return AdoptAdapterFrame(context, separated.Candidate, trace, separated);
             }
-            FinishSeparatedFrame(separated);
+            RetireObsoleteReadyFrame(separated);
         }
 
         if (TryResumeCapacityCandidate(context)) return true;
@@ -2920,6 +2921,7 @@ public sealed partial class MapControl
             if (!TouchCurrent() || !CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
+                if (separated is not null && !IsSeparatedWorkCurrent(separated)) PublishLateSingle(separated);
                 owner?.Dispose();
                 owner = null;
                 lifetime = null;
@@ -2966,6 +2968,7 @@ public sealed partial class MapControl
             if (!TouchCurrent() || !CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
+                if (separated is not null && !IsSeparatedWorkCurrent(separated)) PublishLateSingle(separated);
                 presentationOperation.Dispose();
                 owner?.Dispose();
                 owner = null;
@@ -3761,6 +3764,7 @@ public sealed partial class MapControl
                     && _adapterFrameIdentity == transaction.CandidateIdentity
                     && ReferenceEquals(_adapterAcceptedSnapshot, transaction.CandidateSnapshot))
                 {
+                    if (transaction.CandidateIdentity.IsComplete) _compositionHandler?.SetLateSingle(null);
                     transaction.CandidateOwner.TryWriteAdapterAccepted();
                     transaction.CandidateLifetime.LoadTicket?.Commit();
                 }
@@ -4038,6 +4042,7 @@ public sealed partial class MapControl
             _adapterApply = false;
         }
 
+        RefreshLateSingleTarget();
         if (changed && requestKey is { } key)
         {
             R0InternalEvent.TryWriteIfEnabled(
@@ -4055,6 +4060,7 @@ public sealed partial class MapControl
         ClearPendingPanCenter();
         InvalidateWheelFrameAcquisition(terminal: true);
         InvalidateHeldFrameAcquisition();
+        _compositionHandler?.SetLateSingle(null);
         InvalidateCompositionSelection(PresentationInvalidation.Stop);
         _singlePendingInput = null;
         _presentationAdapter?.RevokeRetainedImageDisplay();

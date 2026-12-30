@@ -4,6 +4,7 @@ using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
+using Mosaica.Rendering.Skia;
 
 namespace Mosaica.UI.Avalonia;
 
@@ -169,13 +170,14 @@ public sealed partial class MapControl
         if (single is { Lifetime.IsSeparated: false }
             && (preserveSingle || reappliedSnapshot is not null && ReferenceEquals(single.Candidate.Snapshot, reappliedSnapshot))
             && IsSeparatedWorkCurrent(single)) return;
-        if (single is null && IsSingleCapacityCandidateCurrent()
+        var keepWaitingSingle = IsSingleCapacityCandidateCurrent()
             && (preserveSingle || reappliedSnapshot is not null
-                && ReferenceEquals(_pairCapacityCandidate!.Snapshot, reappliedSnapshot))) return;
-        if (Interlocked.Exchange(ref _readySingleWork, null) is { } held) FinishSeparatedFrame(held);
-        Interlocked.Exchange(ref _pairCapacityCandidate, null)?.Frame.Dispose();
+                && ReferenceEquals(_pairCapacityCandidate!.Snapshot, reappliedSnapshot));
+        if (single is null && keepWaitingSingle) return;
+        if (_readySingleWork is { } held && !CanKeepLateSingle(held)) FinishSeparatedFrame(held);
+        if (!keepWaitingSingle) Interlocked.Exchange(ref _pairCapacityCandidate, null)?.Frame.Dispose();
         lock (_pairLifecycleGate) UpdatePairShutdownSubscriptionLocked();
-        if (Volatile.Read(ref _separatedFrameWork) is not { } work) return;
+        if (Volatile.Read(ref _separatedFrameWork) is not { } work || CanKeepLateSingle(work)) return;
         work.Invalid = true;
         if (work.Ready && work.Task?.IsCompleted == true) FinishSeparatedFrame(work);
     }
@@ -295,6 +297,13 @@ public sealed partial class MapControl
         var requestedPixels = checked((pair ? 4 : 2) * pixels);
         var reservation = forceSingle ? _separatedImageBudget.TryReserve(requestedPixels)
             : _separatedImageBudget.TryReserveForPresentation(requestedPixels);
+        if (forceSingle && reservation is null && _compositionHandler?.SetLateSingle(null) == true)
+        {
+            // Touch still needs its borrowed raster while the final image is
+            // generated. Reclaim only the optional late Single.
+            releaseVersion = _separatedImageBudget.ReleaseVersion;
+            reservation = _separatedImageBudget.TryReserve(requestedPixels);
+        }
         if (reservation is null)
         {
             _pairCapacityVersion = releaseVersion;
@@ -323,7 +332,7 @@ public sealed partial class MapControl
         _ = work.Task.ContinueWith(_ =>
         {
             if (work.Invalid || _disposed || _pairDispatcherTerminal) FinishSeparatedFrame(work);
-            if (!work.Ready || work.Invalid || _disposed || _pairDispatcherTerminal) return;
+            if (!work.Ready || work.Invalid && work.Lifetime.IsSeparated || _disposed || _pairDispatcherTerminal) return;
             try { completionDispatcher.Post(() => { if (!_disposed && !_pairDispatcherTerminal) RequestAdapterInvalidate(); }); }
             catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e)) { }
         }, TaskScheduler.Default);
@@ -394,6 +403,64 @@ public sealed partial class MapControl
         && ReferenceEquals(work.Adapter, _presentationAdapter) && Bounds.Size == work.Bounds
         && GetRenderScaling() == work.Scale && work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity);
 
+    private bool CanKeepLateSingle(SeparatedFrameWork work) =>
+        !_pairDispatcherTerminal && !work.Invalid && !_disposed && this.IsAttachedToVisualTree()
+        && !work.Lifetime.IsSeparated && work.Candidate.Identity.IsComplete
+        && _presentationMode == MapPresentationMode.AdapterLive
+        && ReferenceEquals(work.Adapter, _presentationAdapter) && work.Adapter.IsInputEnabled
+        && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale
+        && work.Adapter.SnapshotForPanRelease is { IsRunning: true } snapshot
+        && SamePreviewInputs(work.Candidate.Snapshot, snapshot)
+        && !(_adapterFrameIdentity?.IsComplete == true && _adapterAcceptedSnapshot is { } accepted
+            && accepted.Camera == work.Candidate.Snapshot.Camera && SamePreviewInputs(accepted, work.Candidate.Snapshot));
+
+    private void RetireIncompatibleLateSingles(MapSnapshot? snapshot, ViewportMetrics surface)
+    {
+        bool Compatible(SeparatedFrameWork work) =>
+            snapshot is { IsRunning: true } && SamePreviewInputs(work.Candidate.Snapshot, snapshot)
+            && surface == new ViewportMetrics(new SizeD(work.Bounds.Width, work.Bounds.Height), work.Scale);
+        if (_separatedFrameWork is { Lifetime.IsSeparated: false, Candidate.Identity.IsComplete: true } running && !Compatible(running))
+            running.Invalid = true;
+        if (_readySingleWork is { Candidate.Identity.IsComplete: true } ready && !Compatible(ready)) FinishSeparatedFrame(ready);
+        if (_compositionHandler?.RetireIncompatibleLateSingle(snapshot, surface) == true)
+            RequestLateSingleDraw();
+    }
+
+    private void PublishLateSingle(SeparatedFrameWork work)
+    {
+        if (!CanKeepLateSingle(work) || _compositionHandler is not { } handler) return;
+        var snapshot = work.Candidate.Snapshot;
+        var target = GetInputViewport();
+        var source = work.Lifetime.Frame.Viewport;
+        // A tile invalidation alone does not make an obsolete raster a camera fallback.
+        if (work.Adapter.SnapshotForPanRelease?.Camera == snapshot.Camera && target.Camera == source.Camera) return;
+        var markers = SkiaMarkerAdornments.CaptureImages(snapshot.Overlays);
+        if (PresentationImages.TryCreate(work.Lifetime) is not { } images) return;
+        var packet = new PresentationPacket(default, new(images), new(0, 0, images.Geometry.Width, images.Geometry.Height),
+            default, source, snapshot, snapshot.Attribution,
+            new(source.Camera.CenterWorld, source.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale))
+        { VisualOnly = true, MarkerImages = markers };
+        var identity = work.Candidate.Identity;
+        handler.SetLateSingle(new(packet, (identity.SubmissionRevision, identity.InvalidationSequence)),
+            _panInertia is null ? target : null);
+        RequestLateSingleDraw();
+    }
+
+    private void RefreshLateSingleTarget()
+    {
+        if (_compositionHandler?.UpdateLateSingleTarget(_panInertia is null ? GetInputViewport() : null) == true)
+            RequestLateSingleDraw();
+    }
+
+    private void RequestLateSingleDraw() =>
+        _compositionMapVisual?.SendHandlerMessage(LateSingleRedraw.Instance);
+
+    private void RetireObsoleteReadyFrame(SeparatedFrameWork work)
+    {
+        try { PublishLateSingle(work); }
+        finally { FinishSeparatedFrame(work); }
+    }
+
     private async Task GenerateSeparatedFrameAsync(SeparatedFrameWork work)
     {
         var published = false;
@@ -437,6 +504,10 @@ public sealed partial class MapControl
                     }
                     if (published && !_pairDispatcherTerminal) RequestAdapterInvalidate();
                 }
+                else if (!work.Aborted && work.Error is null)
+                {
+                    PublishLateSingle(work);
+                }
             });
         }
         catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e))
@@ -473,8 +544,8 @@ public sealed partial class MapControl
                         {
                             SeparatedDispatcher.Post(() =>
                             {
-                                if (!_pairDispatcherTerminal && !_disposed && ReferenceEquals(_presentationAdapter, work.Adapter)
-                                    && this.IsAttachedToVisualTree() && work.Adapter.IsInputEnabled)
+                                if (!_pairDispatcherTerminal && !_disposed && this.IsAttachedToVisualTree()
+                                    && _presentationAdapter?.IsInputEnabled == true)
                                     RequestAdapterInvalidate();
                             });
                         }

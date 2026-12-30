@@ -421,6 +421,7 @@ public sealed partial class D1PresentationAdapterTests
             using var release = new ManualResetEventSlim();
             var entered = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task? worker = null;
+            var dragPressed = false;
             void BlockSingle(AcceptedFrameLifetime lifetime)
             {
                 if (entered.TrySetResult(lifetime) && !release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
@@ -475,11 +476,20 @@ public sealed partial class D1PresentationAdapterTests
                 else if (boundary == "snapshot") model.SetCamera(new MapCamera(new LngLat(0.1, 0), 1));
                 else if (boundary == "content") model.SetContent(CreatePixelContent("single-replacement", "#0000ff", "new-credit", PixelLineTileAtY(0)).Content);
                 else if (boundary == "interaction")
-                { window.MouseDown(new Point(160, 160), MouseButton.Left); window.MouseMove(new Point(180, 160)); }
+                {
+                    dragPressed = true;
+                    window.MouseDown(new Point(160, 160), MouseButton.Left);
+                    window.MouseMove(new Point(180, 160));
+                }
                 using (var image = window.CaptureRenderedFrame()) { }
                 Assert.False(lifetime.IsFrameDisposedForTesting);
                 release.Set();
                 await worker!.WaitAsync(TimeSpan.FromSeconds(5));
+                if (dragPressed)
+                {
+                    dragPressed = false;
+                    window.MouseUp(new Point(180, 160), MouseButton.Left);
+                }
                 await Eventually(() => { using var image = window.CaptureRenderedFrame(); return lifetime.IsFrameDisposedForTesting; });
                 Assert.NotSame(lifetime, control.AdapterFrameLifetimeForTesting);
                 Assert.Equal(1, lifetime.BaseDisposeCountForTesting);
@@ -488,7 +498,7 @@ public sealed partial class D1PresentationAdapterTests
             {
                 release.Set();
                 if (worker is not null) await worker.WaitAsync(TimeSpan.FromSeconds(5));
-                if (boundary == "interaction") window.MouseUp(new Point(180, 160), MouseButton.Left);
+                if (dragPressed) window.MouseUp(new Point(180, 160), MouseButton.Left);
                 await model.DisposeAsync();
                 await control.DisposeAsync();
                 await Eventually(() => { using var image = window.CaptureRenderedFrame(); return control.SeparatedPixelsForTesting == 0; });

@@ -140,7 +140,7 @@ public sealed class L3WorkerRetryPresentationTests
                 // press-cancellation mutant fails because the first image is lost.
                 Assert.NotNull(control.AdapterFrameIdentityForTesting);
                 Assert.False(invalidAfterInput);
-                Assert.Equal(drag, aborted);
+                Assert.False(aborted);
                 Assert.False(control.SeparatedFramePendingForTesting);
                 if (!drag)
                 {

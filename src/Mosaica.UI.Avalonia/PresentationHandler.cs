@@ -33,6 +33,13 @@ internal sealed record PresentationHoldTarget(long Generation, MapSnapshot Basis
 
 internal readonly record struct PresentationHoldReplacement(long Generation, WorldXY Center, double Zoom);
 internal sealed record PresentationDrawn(PresentationStamp Stamp, PresentationPosition Position, PresentationPacket? Packet = null);
+internal sealed record LateSingleFrame(PresentationPacket Packet, (long Submission, long Invalidation) Order);
+
+internal sealed class LateSingleRedraw
+{
+    internal static LateSingleRedraw Instance { get; } = new();
+    private LateSingleRedraw() { }
+}
 
 // The compositor may redraw between revocation and the next selection. This
 // owns only borrowed pixels, never permission to publish a drawn position.
@@ -62,18 +69,25 @@ internal sealed class InertiaPresentationHandoff
         }
     }
 
+    internal double? ViewportCoverage(PanPreviewDisplayEligibility revoked)
+    {
+        lock (_gate)
+        {
+            if (GetMovedPicture(revoked) is not { } moved || moved.Images.TryAcquire() is not { } lease) return null;
+            using (lease) return PresentationHandler.MapCoverage(moved, lease.Value);
+        }
+    }
+
+    private PresentationPacket? GetMovedPicture(PanPreviewDisplayEligibility revoked) =>
+        ReferenceEquals(revoked.Handoff, this) && revoked.RevokedForHandoff ? _held?.MoveInertiaImage(_center) : null;
+
     internal bool Draw(PanPreviewDisplayEligibility revoked, SKCanvas canvas)
     {
         lock (_gate)
         {
-            if (!ReferenceEquals(revoked.Handoff, this) || !revoked.RevokedForHandoff || _held is not { } packet
-                || packet.Images.TryAcquire() is not { } lease) return false;
-            using (lease)
-            {
-                if (packet.MoveInertiaImage(_center) is not { } moved) return false;
-                PresentationRenderer.Render(moved, lease, canvas);
-                return true;
-            }
+            if (GetMovedPicture(revoked) is not { } moved || moved.Images.TryAcquire() is not { } lease) return false;
+            using (lease) PresentationRenderer.Render(moved, lease, canvas);
+            return true;
         }
     }
 
@@ -259,13 +273,28 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
         return Math.Abs(dx) <= halfPixel && Math.Abs(actual.Center.Y - expected.Center.Y) <= halfPixel;
     }
 
+    private PresentationPacket? MovedPicture(PresentationPacket? selected)
+    {
+        if (_images is null || packet.MoveInertiaImage(_center) is not { } moved
+            || (selected is not null && ShouldYieldTo(selected, moved))
+            || !moved.CoversMap(_images)) return null;
+        return moved;
+    }
+
+    internal double? ViewportCoverage(PresentationPacket? selected)
+    {
+        lock (_gate)
+        {
+            return MovedPicture(selected) is { } moved
+                ? PresentationHandler.MapCoverage(moved, _images!) : null;
+        }
+    }
+
     internal bool Draw(SKCanvas canvas, PresentationPacket? selected = null)
     {
         lock (_gate)
         {
-            if (_images is null || packet.MoveInertiaImage(_center) is not { } moved
-                || (selected is not null && ShouldYieldTo(selected, moved))
-                || !moved.CoversMap(_images) || moved.Images.TryAcquire() is not { } lease) return false;
+            if (MovedPicture(selected) is not { } moved || moved.Images.TryAcquire() is not { } lease) return false;
             using (lease)
             {
                 if (HoldsVisiblePicture && moved.Overlay is not null)
@@ -309,7 +338,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private volatile PresentationPacket? _selected;
     private PresentationStamp _stamp;
-    private bool _ended;
+    private volatile bool _ended;
     private long _postedRevision;
     private PressPresentationHold? _pressHold;
     private readonly object _touchDrawGate = new();
@@ -326,11 +355,16 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     // drawn only as pixels: never hit, load or formal drawn evidence.
     private readonly object _standInGate = new();
     private PresentationPacket? _standIn;
+    // Serializes late draws with replacement and invalidation. Coverage and
+    // image disposal run outside this gate.
+    private readonly object _lateSingleGate = new();
+    private LateSingleFrame? _lateSingle;
+    private ViewportSnapshot? _lateSingleTarget;
     private (PresentationStamp Stamp, bool StandIn)? _lastPictureDraw;
     private PresentationPacket? _reserved;
     private PanPreviewDisplayEligibility? _reservedGate;
     private long _reservedToken;
-    private bool _terminated;
+    private volatile bool _terminated;
     private long _appliedHoldGeneration;
     // The last hold generation whose empty selection was applied here, and
     // whether a map is actually held, published together under one lock. The UI
@@ -596,7 +630,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     // borrow or reservation is admitted on this handler.
     internal void CloseForTerminal()
     {
-        lock (_standInGate) _terminated = true;
+        SetLateSingle(null, terminal: true);
         ReleaseStandIn();
     }
 
@@ -810,6 +844,11 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     public override void OnMessage(object message)
     {
+        if (message is LateSingleRedraw)
+        {
+            RequestInvalidation();
+            return;
+        }
         var previous = _stamp;
         try { Apply(message); }
         finally
@@ -840,7 +879,11 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         _stamp = update.Stamp;
         Volatile.Write(ref _appliedRevision, update.Stamp.Revision);
         _ended = update.Ended;
-        if (_ended) SetPressHold(null);
+        if (_ended)
+        {
+            SetLateSingle(null);
+            SetPressHold(null);
+        }
         var next = update.Ended ? null : candidate;
         // Pair atomic publication with the draw's publish/recheck only when
         // the old packet could publish a basis. Ordinary packets take no lock.
@@ -892,11 +935,141 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     internal int MissingSkiaCount { get; private set; }
 
+    internal bool SetLateSingle(LateSingleFrame? frame, ViewportSnapshot? target = null, bool terminal = false)
+    {
+        LateSingleFrame? retired;
+        lock (_lateSingleGate)
+        {
+            if (terminal) _terminated = true;
+            if (frame is not null && (_terminated || _ended
+                || _lateSingle is { } current && frame.Order.CompareTo(current.Order) < 0))
+                retired = frame;
+            else
+            {
+                retired = _lateSingle;
+                _lateSingle = frame;
+                _lateSingleTarget = target;
+            }
+        }
+        RetireOptionalTouchDraw(retired?.Packet);
+        return retired is not null;
+    }
+
+    internal bool RetireIncompatibleLateSingle(MapSnapshot? snapshot, ViewportMetrics surface)
+    {
+        PresentationPacket retired;
+        lock (_lateSingleGate)
+        {
+            if (_lateSingle?.Packet is not { } packet) return false;
+            if (snapshot is { IsRunning: true } && MapControl.SamePreviewInputs(packet.Overlay!, snapshot)
+                && packet.Position.LogicalSize == surface.LogicalSize && packet.Position.DeviceScale == surface.DeviceScale)
+                return false;
+            retired = packet;
+            _lateSingle = null;
+            _lateSingleTarget = null;
+        }
+        RetireOptionalTouchDraw(retired);
+        return true;
+    }
+
+    internal bool UpdateLateSingleTarget(ViewportSnapshot? target)
+    {
+        lock (_lateSingleGate)
+        {
+            if (_terminated || _lateSingle is null || _lateSingleTarget == target) return false;
+            _lateSingleTarget = target;
+            return true;
+        }
+    }
+
+    internal static double MapCoverage(PresentationPacket packet, PresentationImages images)
+    {
+        if (images.IsBackgroundOnly) return 0;
+        var coverage = images.Scene is null ? packet.Destination : packet.InertiaSceneCoverage;
+        return coverage is { } rect
+            ? PanImagePlacement.ViewportCoverage(rect.X, rect.Y, rect.Width, rect.Height, packet.Position.LogicalSize)
+            : 1;
+    }
+
+    private double CurrentMapCoverage(PresentationPacket? selected)
+    {
+        var press = PressHold;
+        if (press?.ViewportCoverage(selected) is { } pressed) return pressed;
+        var hold = HoldTarget;
+        if (selected is null || hold is not null && !QualifiesForHold(selected, hold) && !IsProvisionalForHold(selected, hold))
+            return MovedStandInCoverage(hold);
+        var eligibility = selected.DrawEligibility;
+        if (eligibility is { IsEligible: false } || hold is null && selected.HoldProvisionalStaysInGeneration)
+            return eligibility?.Handoff?.ViewportCoverage(eligibility)
+                ?? press?.ViewportCoverage(null) ?? MovedStandInCoverage(hold);
+        using var lease = selected.Images.TryAcquire();
+        if (lease is null) return press?.ViewportCoverage(null) ?? MovedStandInCoverage(hold);
+        if (!selected.CoversMap(lease.Value) && press?.ViewportCoverage(null) is { } fallback) return fallback;
+        return MapCoverage(selected, lease.Value);
+    }
+
+    private double MovedStandInCoverage(PresentationHoldTarget? hold)
+    {
+        // DrawStandIn can fall back to its original placement. Only the
+        // successful move counts as coverage at the hold camera.
+        if (hold is not { Center: { } center, Zoom: { } zoom }) return 0;
+        PresentationPacket? standIn;
+        lock (_standInGate) standIn = _standIn;
+        if (standIn is null || !SuitsHold(standIn, hold)) return 0;
+        using var held = standIn.Images.TryAcquire();
+        return held is not null && !IsReleased(held.Value)
+            && MoveMapOnlyCovering(standIn, held.Value, center, zoom) is not null ? 1 : 0;
+    }
+
+    internal Action? BeforeLateSingleDrawForTesting { get; set; }
+
+    private bool DrawLateSingle(SKCanvas canvas, PresentationPacket? selected)
+    {
+        LateSingleFrame frame;
+        ViewportSnapshot target;
+        lock (_lateSingleGate)
+        {
+            if (_terminated || _lateSingle is not { } current || _lateSingleTarget is not { } viewport) return false;
+            frame = current;
+            target = viewport;
+        }
+        if (frame.Packet.Images.TryAcquire() is not { } lease) return false;
+        using (lease)
+        {
+            var packet = frame.Packet;
+            var (scale, x, y) = PanImagePlacement.Scaled(packet.Viewport, target);
+            var sourceSize = packet.Viewport.Metrics.LogicalSize;
+            var size = target.Metrics.LogicalSize;
+            var destination = new PresentationRect(x, y, scale * sourceSize.Width, scale * sourceSize.Height);
+            var coverage = PanImagePlacement.ViewportCoverage(x, y, destination.Width, destination.Height, size);
+            if (!(coverage > 0 && coverage > CurrentMapCoverage(selected))) return false;
+            var draw = packet with
+            {
+                Destination = destination,
+                Viewport = target,
+                Position = new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale),
+                OverlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay!, target),
+            };
+            BeforeLateSingleDrawForTesting?.Invoke();
+            lock (_lateSingleGate)
+            {
+                // Camera motion schedules another draw. Finish this one at its computed position.
+                if (_terminated || _ended || !ReferenceEquals(_lateSingle, frame)
+                    || _lateSingleTarget is null) return false;
+                PresentationRenderer.Render(draw, lease, canvas);
+            }
+        }
+        lock (_standInGate) _lastPictureDraw = null;
+        ClearHitForHeldDraw();
+        return true;
+    }
+
     // Same path as OnRender, callable without an Avalonia window.
     internal bool Render(SKCanvas canvas)
     {
         var packet = _selected;
         if (_ended) return false;
+        if (DrawLateSingle(canvas, packet)) return true;
         var epoch = packet?.HitTicket?.Epoch ?? HitEpoch;
         var logicalSize = packet?.Position.LogicalSize ?? default;
         var hitClip = SKRect.Create(0, 0, (float)logicalSize.Width, (float)logicalSize.Height);

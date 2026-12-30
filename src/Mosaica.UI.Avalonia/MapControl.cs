@@ -301,6 +301,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
                 ReclaimInertiaWheelSource();
                 // A held stand-in is optional too: the next image must be reservable.
                 handler?.ReleaseStandIn();
+                handler?.SetLateSingle(null);
             },
         };
         _frameTraceCollector = TryCreateFrameTraceCollector();
@@ -928,6 +929,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _compositionHandler?.PressHold?.Move(new(_previousPointer.X, _previousPointer.Y), new(current.X, current.Y),
             new(requestedCenter, viewport.Camera.Zoom));
         _panInputCenter = requestedCenter;
+        RefreshLateSingleTarget();
         if (_presentationMode == MapPresentationMode.AdapterLive
             && _panPreviewImage is null
             && _adapterFrameOwner?.HasReadyImages == true
@@ -1471,6 +1473,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         ObserveHitViewport(logicalSize, deviceScale);
         var carryTouch = OwnsCapacityResizeMetrics(logicalSize, deviceScale);
         var metrics = new ViewportMetrics(logicalSize, deviceScale);
+        RetireIncompatibleLateSingles(_presentationAdapter?.SnapshotForPanRelease, metrics);
         if (_synchronizedViewportMetrics != metrics)
         {
             carryTouch = carryTouch || CarryCapacityBlockedTouchAcrossResize(logicalSize, deviceScale);
@@ -1732,6 +1735,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
 
     internal void RetireTemporaryPanPreviewForAppliedSnapshot(MapSnapshot snapshot)
     {
+        RetireIncompatibleLateSingles(snapshot, new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
         if (_touchBasis is not null && _presentationAdapter?.ReadTouchCameraBasis() is { } live
             && !OwnsAppliedTouchSnapshot(live))
             CancelTouch(releaseContacts: false);

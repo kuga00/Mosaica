@@ -180,21 +180,21 @@ public sealed partial class MapControl
         public void Dispose() { lock (_gate) { if (!_disposed) { _disposed = true; lease.Dispose(); } } }
     }
 
-    private void BeginPanInertiaSamples(Point origin)
+    private void BeginPanInertiaSamples(Point origin, uint inputTimestamp)
     {
         _panInertiaSamples.Clear();
         _panSampleStart = _animationClock.GetTimestamp();
-        _panInertiaSamples.Record(TimeSpan.Zero, ToScreen(origin));
+        _panInertiaSamples.Record(TimeSpan.Zero, ToScreen(origin), inputTimestamp);
     }
 
-    private void RecordPanInertiaSample(IPointer pointer, Point current)
+    private void RecordPanInertiaSample(IPointer pointer, Point current, uint inputTimestamp)
     {
         if (_presentationMode != MapPresentationMode.AdapterLive || pointer.Type != PointerType.Mouse) return;
         var now = _animationClock.GetElapsedTime(_panSampleStart, _animationClock.GetTimestamp());
-        _panInertiaSamples.Record(now, ToScreen(current));
+        _panInertiaSamples.Record(now, ToScreen(current), inputTimestamp);
     }
 
-    private bool TryBeginPanInertia(IPointer pointer, Point point)
+    private bool TryBeginPanInertia(IPointer pointer, Point point, uint inputTimestamp)
     {
         if (pointer.Type != PointerType.Mouse || !ReferenceEquals(pointer.Captured, this)
             || _presentationMode != MapPresentationMode.AdapterLive || TopLevel.GetTopLevel(this) is null
@@ -213,7 +213,8 @@ public sealed partial class MapControl
             return false;
 
         var now = _animationClock.GetTimestamp();
-        var velocity = _panInertiaSamples.AtRelease(_animationClock.GetElapsedTime(_panSampleStart, now), ToScreen(point));
+        var velocity = _panInertiaSamples.AtRelease(_animationClock.GetElapsedTime(_panSampleStart, now),
+            ToScreen(point), inputTimestamp);
         if (MapPanDecay.TryCreate(velocity) is not { } motion)
             return false;
         var basis = new ViewportSnapshot(CreateCamera(visualCenter, preview.Viewport.Camera.Zoom), preview.Viewport.Metrics);

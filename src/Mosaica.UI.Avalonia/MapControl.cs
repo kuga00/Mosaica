@@ -791,7 +791,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
 
         if (e.Pointer.Type == PointerType.Mouse && _presentationMode == MapPresentationMode.AdapterLive)
-            BeginPanInertiaSamples(point.Position);
+            BeginPanInertiaSamples(point.Position, unchecked((uint)e.Timestamp));
 
         if (_presentationMode == MapPresentationMode.AdapterLive && e.Pointer.Type == PointerType.Mouse
             && point.Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed && e.ClickCount == 2)
@@ -873,7 +873,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
         if (current != _previousPointer) ClearInertiaRelease();
-        RecordPanInertiaSample(e.Pointer, current);
+        RecordPanInertiaSample(e.Pointer, current, unchecked((uint)e.Timestamp));
         var viewport = GetInputViewport();
         var requestedCenter = MapInputInteraction.DragCenter(
             viewport, new ScreenPoint(_previousPointer.X, _previousPointer.Y),
@@ -953,7 +953,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         var isClick = press is not null && ReferenceEquals(press.Pointer, e.Pointer)
             && ReferenceEquals(e.Pointer.Captured, this) && e.GetPosition(this) == press.Point
             && e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonReleased;
-        if (!TryBeginPanInertia(e.Pointer, e.GetPosition(this)))
+        if (!TryBeginPanInertia(e.Pointer, e.GetPosition(this), unchecked((uint)e.Timestamp)))
         {
             StopPointerInteraction(ordinaryRelease: true);
             if (isClick) FinishMapClick(press!, 4);

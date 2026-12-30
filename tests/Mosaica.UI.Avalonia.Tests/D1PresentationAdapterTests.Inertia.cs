@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
@@ -223,13 +224,23 @@ public sealed partial class D1PresentationAdapterTests
             await using var f = await InertiaFixture.Create();
             var before = f.Model.Snapshot;
             // Net displacement zero; the last two moves are still fast enough to start inertia.
-            f.Window.MouseDown(new Point(160, 160), MouseButton.Left);
-            f.Clock.Advance(20);
-            f.Window.MouseMove(new Point(108, 160));
-            f.Clock.Advance(100);
-            f.Window.MouseMove(new Point(134, 160));
-            f.Clock.Advance(20);
-            f.Window.MouseMove(new Point(160, 160));
+            var origin = new Point(160, 160);
+            var pointer = new global::Avalonia.Input.Pointer(427, PointerType.Mouse, true);
+            ulong inputTime = 1000;
+            f.Control.RaiseEvent(new PointerPressedEventArgs(f.Control, pointer, f.Window, origin, inputTime,
+                new(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed), KeyModifiers.None, 1));
+            Move(new(108, 160), 20);
+            Move(new(134, 160), 100);
+            Move(origin, 20);
+
+            void Move(Point point, int elapsed)
+            {
+                // The long wait is part of the gesture, on both clocks.
+                f.Clock.Advance(elapsed);
+                inputTime += (uint)elapsed;
+                f.Control.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, f.Control, pointer, f.Window,
+                    point, inputTime, new(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+            }
 
             var dispatcher = new PairTestDispatcher();
             f.Control.SeparatedDispatcher = dispatcher;
@@ -250,7 +261,8 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() => Volatile.Read(ref dispatcher.Pending) is not null);
                 dispatcher.Complete();
                 await task.WaitAsync(TimeSpan.FromSeconds(5));
-                f.Window.MouseUp(new Point(160, 160), MouseButton.Left);
+                f.Control.RaiseEvent(new PointerReleasedEventArgs(f.Control, pointer, f.Window, origin, inputTime,
+                    new(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
                 Assert.Equal(1, f.Clock.Count);
                 transfer.SetValue(f.Control, false);
 

@@ -18,24 +18,26 @@ internal sealed class TouchFlick
     internal bool IsSampling { get; private set; }
     internal bool IsGliding => _glide is not null;
 
-    internal bool Press(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed, bool otherPointerHeld)
+    internal bool Press(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed, bool otherPointerHeld,
+        uint? inputTimestamp = null)
     {
         IsSampling = contactCount == 1 && !suppressed && !otherPointerHeld;
-        if (IsSampling) _samples.Record(time, point);
+        if (IsSampling) _samples.Record(time, point, inputTimestamp);
         else _samples.Clear(); // A pinch never becomes a flick on finger-up.
         return IsSampling;
     }
 
-    internal void Move(ScreenPoint point, TimeSpan time)
+    internal void Move(ScreenPoint point, TimeSpan time, uint? inputTimestamp = null)
     {
-        if (IsSampling) _samples.Record(time, point);
+        if (IsSampling) _samples.Record(time, point, inputTimestamp);
     }
 
     // Sample before the contact is removed, then start using the post-release drag and work state.
-    internal MapPanDecay? SampleRelease(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed)
+    internal MapPanDecay? SampleRelease(ScreenPoint point, TimeSpan time, int contactCount, bool suppressed,
+        uint? inputTimestamp = null)
     {
         var flick = IsSampling && !suppressed && contactCount == 1
-            ? MapPanDecay.TryCreate(_samples.AtRelease(time, point)) : null;
+            ? MapPanDecay.TryCreate(_samples.AtRelease(time, point, inputTimestamp)) : null;
         IsSampling = false;
         _samples.Clear();
         return flick;

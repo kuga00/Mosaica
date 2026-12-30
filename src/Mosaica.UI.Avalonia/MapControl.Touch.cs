@@ -66,7 +66,8 @@ public sealed partial class MapControl
         if (_touchBasis is { } current && !_touch.Contains(e.Pointer.Id)
             && _touch.Press(e.Pointer.Id, ToScreen(p), time, current))
         {
-            var firstContact = _touchFlick.Press(ToScreen(p), time, _touch.Count, _touch.Suppressed, _touchPointers.Count != 0);
+            var firstContact = _touchFlick.Press(ToScreen(p), time, _touch.Count, _touch.Suppressed, _touchPointers.Count != 0,
+                unchecked((uint)e.Timestamp));
             _touchClickPress = firstContact && e.Pointer.IsPrimary && !stoppedGlide && !stoppedPan
                 ? BeginMapClick(e.Pointer, p) : null;
             if (_touch.Count == 2)
@@ -105,7 +106,7 @@ public sealed partial class MapControl
         if (_touchPointers.TryGetValue(e.Pointer.Id, out var pointer) && ReferenceEquals(pointer, e.Pointer))
         {
             var point = e.GetPosition(this);
-            if (_touchFlick.IsSampling) _touchFlick.Move(ToScreen(point), TouchTime());
+            if (_touchFlick.IsSampling) _touchFlick.Move(ToScreen(point), TouchTime(), unchecked((uint)e.Timestamp));
             _touch.Move(pointer.Id, ToScreen(point));
             ScheduleTouchMotion();
             ConsumeTouch(e);
@@ -121,7 +122,7 @@ public sealed partial class MapControl
         var epoch = _touchEpoch;
         var point = e.GetPosition(this);
         var time = TouchTime();
-        var flick = _touchFlick.SampleRelease(ToScreen(point), time, _touch.Count, _touch.Suppressed);
+        var flick = _touchFlick.SampleRelease(ToScreen(point), time, _touch.Count, _touch.Suppressed, unchecked((uint)e.Timestamp));
         bool singleTap = false;
         var tap = _touchBasis is { } basis
             ? _touch.Release(pointer.Id, ToScreen(point), time, basis, out singleTap) : null;

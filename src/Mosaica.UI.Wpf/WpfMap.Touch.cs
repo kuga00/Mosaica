@@ -65,7 +65,7 @@ internal sealed partial class WpfMap
         var point = ToScreen(e.GetTouchPoint(this).Position);
         var time = TouchTime();
         if (_touchBasis is not { } basis || !_touch.Press(device.Id, point, time, basis)) return;
-        _touchFlick.Press(point, time, _touch.Count, _touch.Suppressed, _touchDevices.Count != 0);
+        _touchFlick.Press(point, time, _touch.Count, _touch.Suppressed, _touchDevices.Count != 0, unchecked((uint)e.Timestamp));
         _touchDevices.Add(device.Id, device);
         device.Deactivated += OnTouchDeactivated;
         if (!CaptureTouch(device) || _touch.Suppressed) CancelTouch();
@@ -79,7 +79,7 @@ internal sealed partial class WpfMap
         if (_closing || !OwnsTouch(e.TouchDevice)) return;
 
         var point = ToScreen(e.GetTouchPoint(this).Position);
-        if (_touchFlick.IsSampling) _touchFlick.Move(point, TouchTime());
+        if (_touchFlick.IsSampling) _touchFlick.Move(point, TouchTime(), unchecked((uint)e.Timestamp));
         _touch.Move(e.TouchDevice.Id, point);
         UpdateTouchRendering();
     }
@@ -94,7 +94,7 @@ internal sealed partial class WpfMap
         var epoch = _touchEpoch;
         var point = ToScreen(e.GetTouchPoint(this).Position);
         var time = TouchTime();
-        var flick = _touchFlick.SampleRelease(point, time, _touch.Count, _touch.Suppressed);
+        var flick = _touchFlick.SampleRelease(point, time, _touch.Count, _touch.Suppressed, unchecked((uint)e.Timestamp));
         var tap = _touch.Release(device.Id, point, time, basis);
         _touchFlick.StartGlide(flick, point, tap is not null, _touch.HasStartedDrag, _touch.HasWork, _touchChanged);
         ForgetTouch(device);

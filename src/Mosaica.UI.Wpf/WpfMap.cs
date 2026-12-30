@@ -168,7 +168,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         var point = ToScreen(e.GetPosition(this));
         _pressedAt = Stopwatch.GetTimestamp();
         _releaseVelocity.Clear();
-        _releaseVelocity.Record(TimeSpan.Zero, point);
+        _releaseVelocity.Record(TimeSpan.Zero, point, unchecked((uint)e.Timestamp));
         if (e.ClickCount == 2) _input.BeginDoubleClick(point);
         else BeginPan(point);
         e.Handled = true;
@@ -196,7 +196,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         var snapshot = _model.Snapshot;
         var center = MapInputInteraction.DragCenter(MapInputInteraction.SnapshotViewport(snapshot),
             _previous, point, subtractBeforeAdding: true);
-        _releaseVelocity.Record(Stopwatch.GetElapsedTime(_pressedAt), point);
+        _releaseVelocity.Record(Stopwatch.GetElapsedTime(_pressedAt), point, unchecked((uint)e.Timestamp));
         _previous = point;
         _adapter.RequestCamera(new MapCamera(center, snapshot.Camera.Zoom));
         e.Handled = true;
@@ -222,7 +222,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         }
         if (!_input.IsPanning) return;
         _input.EndPan();
-        if (_closing || !IsMouseCaptured || !StartGlide(ToScreen(e.GetPosition(this))))
+        if (_closing || !IsMouseCaptured || !StartGlide(ToScreen(e.GetPosition(this)), unchecked((uint)e.Timestamp)))
             EndPan();
         ReleaseMouseCapture();
         e.Handled = true;
@@ -264,9 +264,9 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
 
     private static ScreenPoint ToScreen(Point point) => new(point.X, point.Y);
 
-    private bool StartGlide(ScreenPoint point)
+    private bool StartGlide(ScreenPoint point, uint inputTimestamp)
     {
-        var velocity = _releaseVelocity.AtRelease(Stopwatch.GetElapsedTime(_pressedAt), point);
+        var velocity = _releaseVelocity.AtRelease(Stopwatch.GetElapsedTime(_pressedAt), point, inputTimestamp);
         if (MapPanDecay.TryCreate(velocity) is not { } decay) return false;
 
         _glide = new GlideRun(decay, MapInputInteraction.SnapshotViewport(_model.Snapshot), Stopwatch.GetTimestamp());

@@ -108,12 +108,11 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private bool CanMoveOnly(ViewportSnapshot viewport, MapContent content)
     {
         if (_submitted is not { } last || !ReferenceEquals(content, _configuredContent)
-            || last.Visible.Metrics != viewport.Metrics || last.Visible.Camera.Zoom != viewport.Camera.Zoom
-            || last.Draw.Metrics == last.Visible.Metrics)
+            || last.Visible.Metrics != viewport.Metrics || last.Visible.Camera.Zoom != viewport.Camera.Zoom)
             return false;
 
         // Measure from the last request, even while its replacement image is still being drawn.
-        return !PanBufferViewport.ReachedThreshold(last.Visible, viewport, last.Draw.Metrics.LogicalSize);
+        return !PanBufferViewport.ShouldRequestWhileMoving(last.Visible, viewport, last.Draw.Metrics.LogicalSize);
     }
 
     private void Configure(MapSnapshot snapshot, MapContent content)

@@ -18,12 +18,26 @@ internal static class PanBufferViewport
     }
 
     internal static bool ReachedThreshold(SizeD image, SizeD visible, double offsetX, double offsetY)
+        => TryGetMargins(image, visible, out var margins) && ReachedHalfMargin(margins, offsetX, offsetY);
+
+    internal static bool ShouldRequestWhileMoving(ViewportSnapshot reference, ViewportSnapshot destination, SizeD image)
     {
-        var marginX = (image.Width - visible.Width) / 2;
-        var marginY = (image.Height - visible.Height) / 2;
-        if (marginX <= 0 || marginY <= 0) return false;
-        return Math.Abs(offsetX) >= marginX / 2 || Math.Abs(offsetY) >= marginY / 2;
+        if (!TryGetMargins(image, destination.Metrics.LogicalSize, out var margins)) return true;
+        var (_, x, y) = PanImagePlacement.Scaled(reference, destination);
+        return ReachedHalfMargin(margins, x, y);
     }
+
+    internal static bool ShouldRequestWhileMoving(SizeD image, SizeD visible, double offsetX, double offsetY)
+        => !TryGetMargins(image, visible, out var margins) || ReachedHalfMargin(margins, offsetX, offsetY);
+
+    private static bool TryGetMargins(SizeD image, SizeD visible, out (double X, double Y) margins)
+    {
+        margins = ((image.Width - visible.Width) / 2, (image.Height - visible.Height) / 2);
+        return margins.X > 0 && margins.Y > 0;
+    }
+
+    private static bool ReachedHalfMargin((double X, double Y) margins, double offsetX, double offsetY)
+        => Math.Abs(offsetX) >= margins.X / 2 || Math.Abs(offsetY) >= margins.Y / 2;
 
     internal static LngLat PredictInertiaCenter(
         ViewportSnapshot basis, MapPanInertia motion, TimeSpan elapsed, TimeSpan? bufferDuration)

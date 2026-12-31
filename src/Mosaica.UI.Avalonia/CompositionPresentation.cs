@@ -353,7 +353,7 @@ public sealed partial class MapControl
 
             void SendEmpty()
             {
-                var hold = BeginCompositionHold(sequence, camera ?? releaseCamera, relativeZoom);
+                var hold = BeginCompositionHold(sequence, camera ?? releaseCamera, relativeZoom, releaseCamera is not null);
                 if (relativeZoom && hold is not null && IsCurrentWheelInput(session, adapter, snapshot, sequence)
                     && TryContinueInertiaWheelPlacement(sequence, hold, snapshot)) return;
                 if (SendEmptyCompositionSelection(PresentationInvalidation.Input, hold) && relativeZoom

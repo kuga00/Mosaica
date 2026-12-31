@@ -7,6 +7,7 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
 
@@ -22,17 +23,18 @@ public sealed partial class D1PresentationAdapterTests
         internal AvaloniaMapPresentationAdapter Adapter { get; }
         internal A1DeferredAdapter Deferred { get; }
         internal MapModel Model { get; }
-        internal Setup Setup { get; } = CreatePixelContent("input-hold", "#ff0000", "credit", PixelLineTileAtY(220));
+        internal Setup Setup { get; }
         internal CompositionCapture? Capture { get; private set; }
         internal MapSnapshot Initial { get; private set; } = null!;
 
-        internal HoldFixture()
+        internal HoldFixture(int lineY = 220, double zoom = 1)
         {
+            Setup = CreatePixelContent("input-hold", "#ff0000", "credit", PixelLineTileAtY(lineY));
             Window = new Window { Width = 320, Height = 320, Content = Control };
             Adapter = Control.CreatePresentationAdapterForTesting();
             Adapter.SetAttached(true);
             Deferred = new A1DeferredAdapter(Adapter);
-            Model = new MapModel(Deferred, new MapCamera(new LngLat(0, 0), 1), new MapViewport(320, 320, 1));
+            Model = new MapModel(Deferred, new MapCamera(new LngLat(0, 0), zoom), new MapViewport(320, 320, 1));
         }
 
         internal async Task Start()
@@ -78,6 +80,69 @@ public sealed partial class D1PresentationAdapterTests
             await Model.DisposeAsync();
         }
     }
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData("pan")]
+    [InlineData("zoom")]
+    [InlineData("outside")]
+    [InlineData("release")]
+    public Task InputHold_DragPlacesTheHeldMapAtTheRequestedCamera(string path) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = new HoldFixture(lineY: 0, zoom: 4);
+            await f.Start();
+            var capture = f.Capture!;
+            var initial = capture.Submit();
+            using var before = new InjectedSkiaFeature(320, 320, 1);
+            Assert.True(capture.Draw(before));
+            using var original = before.Snapshot();
+            Assert.True(IsRed(original.GetPixel(2, 160)));
+
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            var handler = f.Control.CompositionHandlerForTesting!;
+            f.Window.MouseDown(new Point(160, 160), MouseButton.Left);
+            // Exercise the compositor stand-in when a press preview is unavailable.
+            handler.SetPressHold(null);
+            // The retained raster has padding on both sides of the viewport.
+            var end = new Point(path == "outside" ? 1060 : 700, 160);
+            ControlField("_suppressRetainedFrameForPanPreview").SetValue(f.Control, 1);
+            MoveBeforeNextRender(f.Control, f.Window, end);
+            capture.DeliverMessages();
+            var dragHold = Assert.IsType<PresentationHoldTarget>(handler.HoldTarget);
+            Assert.Equal(initial.Stamp, handler.StandInForTesting?.Stamp);
+
+            if (path == "zoom")
+            {
+                // The requested camera has advanced a zoom while the drawn pixels are still at the old zoom.
+                var zoom = initial.Position.Zoom - 3;
+                await f.Input(new(WebMercator.Unproject(dragHold.Center!.Value), zoom));
+                Assert.Equal(zoom, handler.HoldTarget?.Zoom);
+            }
+            if (path == "release")
+            {
+                f.Window.MouseUp(end, MouseButton.Left);
+                capture.DeliverMessages();
+                Assert.False(f.Control.IsPanningForTesting);
+                var releaseHold = Assert.IsType<PresentationHoldTarget>(handler.HoldTarget);
+                Assert.NotEqual(dragHold.Generation, releaseHold.Generation);
+            }
+
+            CheckPixels();
+            if (path == "release") CheckPixels(); // another compositor draw with no replacement
+
+            void CheckPixels()
+            {
+                using var feature = new InjectedSkiaFeature(320, 320, 1);
+                Assert.Equal(path != "outside", capture.Draw(feature));
+                using var pixels = feature.Snapshot();
+                Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(2, 160));
+                if (path != "outside")
+                    Assert.True(IsRed(pixels.GetPixel(path == "zoom" ? 250 : 200, 160)));
+                if (path == "zoom")
+                    Assert.Equal(InjectedSkiaFeature.Sentinel, pixels.GetPixel(85, 160));
+            }
+        });
 
     [Trait("Category", "E2E")]
     [Fact]

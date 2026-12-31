@@ -47,7 +47,7 @@ public sealed partial class MapControl
     private long _wheelHandoffToken;
     private long _wheelHandoffTokens;
 
-    private PresentationHoldTarget? BeginCompositionHold(ulong sequence, MapCamera? camera, bool wheel = false)
+    private PresentationHoldTarget? BeginCompositionHold(ulong sequence, MapCamera? camera, bool wheel, bool release)
     {
         var handoff = wheel ? _wheelHandoffToken : 0;
         _wheelHandoffToken = 0;
@@ -66,9 +66,12 @@ public sealed partial class MapControl
         { ExpectsHeldMap = expects };
         _compositionHold = hold;
         BindInertiaWheelSource(sequence, handoff, previous, hold, wheel);
+        // A release can start a new generation before the drag's replacement draws.
+        var followsDrag = camera is not null && !wheel
+            && (release ? previous?.Target?.FollowsDrag == true : _isPanning);
         return hold.Target = new(hold.Generation, basis, new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling(),
             camera is { } requested ? WebMercator.Project(requested.Center) : null, camera?.Zoom)
-        { HandoffToken = handoff };
+        { HandoffToken = handoff, FollowsDrag = followsDrag };
     }
 
     // The hold of the named input, if it is that input's live current hold.

@@ -29,6 +29,8 @@ internal sealed record PresentationHoldTarget(long Generation, MapSnapshot Basis
 {
     // Nonzero only for the wheel that stopped inertia and reserved a handoff.
     internal long HandoffToken { get; init; }
+    // Keep the drag placement until this hold is replaced, including on release.
+    internal bool FollowsDrag { get; init; }
 }
 
 internal readonly record struct PresentationHoldReplacement(long Generation, WorldXY Center, double Zoom);
@@ -707,8 +709,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     }
 
     // Draws the held map (hold) or the wheel handoff reserved under the inertia
-    // gate (no hold yet, selected inertia packet revoked). Moves it map-only to
-    // the hold camera only when the moved raster still covers the viewport.
+    // gate (no hold yet, selected inertia packet revoked).
     private bool DrawStandIn(SKCanvas canvas, PresentationHoldTarget? hold, PresentationPacket? revoked)
     {
         PresentationPacket? standIn;
@@ -724,14 +725,93 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
                 || !SameSurface(standIn, revoked.Position.LogicalSize, revoked.Position.DeviceScale)) return false;
         using var lease = standIn.Images.TryAcquire();
         if (lease is null || lease.Value.IsBackgroundOnly || IsReleased(lease.Value)) return false;
-        var draw = hold is { Center: { } center, Zoom: { } zoom }
-            ? MoveMapOnlyCovering(standIn, lease.Value, center, zoom) ?? standIn
-            : standIn;
-        PresentationRenderer.Render(draw, lease, canvas);
+        if (hold is { FollowsDrag: true, Center: { } dragCenter, Zoom: { } dragZoom })
+        {
+            if (!DrawDragStandIn(canvas, standIn, lease, dragCenter, dragZoom))
+            {
+                lock (_standInGate)
+                {
+                    if (ReferenceEquals(_holdTarget, hold) && _lastPictureDraw == (standIn.Stamp, true))
+                        _lastPictureDraw = null;
+                }
+                return false;
+            }
+        }
+        else
+        {
+            var moved = hold is { Center: { } center, Zoom: { } zoom }
+                ? MoveMapOnlyCovering(standIn, lease.Value, center, zoom) : null;
+            PresentationRenderer.Render(moved ?? standIn, lease, canvas);
+        }
         // Keep the source packet: the press places it at the current camera
         // and projects its separate overlays from there.
         lock (_standInGate) _lastPictureDraw = hold is not null ? (standIn.Stamp, true) : null;
         ClearHitForHeldDraw();
+        return true;
+    }
+
+    private static (PresentationRect Source, PresentationRect Destination,
+        (double Scale, double X, double Y) Transform, double Coverage)? PlaceDragStandIn(
+        PresentationPacket packet, PresentationImages images, WorldXY center, double zoom)
+    {
+        var metrics = packet.Viewport.Metrics;
+        var target = new ViewportSnapshot(new CameraState(center, zoom, 0, Insets.Zero), metrics);
+        var (scale, x, y) = PanImagePlacement.Scaled(packet.Viewport, target);
+        var size = packet.Position.LogicalSize;
+        PresentationRect source = default;
+        PresentationRect bounds;
+        if (images.Scene is null)
+        {
+            if (WholeRaster(packet, images.Geometry) is not { } whole) return null;
+            (source, bounds) = whole;
+        }
+        else
+        {
+            var viewport = SKRect.Create((float)size.Width, (float)size.Height);
+            var visible = packet.InertiaSceneCoverage is { } coverage
+                ? SKRect.Intersect(viewport, coverage.ToSkia()) : viewport;
+            bounds = new(visible.Left, visible.Top, visible.Width, visible.Height);
+        }
+        var placed = new PresentationRect(x + bounds.X * scale, y + bounds.Y * scale,
+            bounds.Width * scale, bounds.Height * scale);
+        var overlap = PanImagePlacement.ViewportCoverage(placed.X, placed.Y, placed.Width, placed.Height, size);
+        return overlap > 0 ? (source, placed, (scale, x, y), overlap) : null;
+    }
+
+    private static bool DrawDragStandIn(SKCanvas canvas, PresentationPacket packet,
+        PresentationLifetime<PresentationImages>.Lease lease, WorldXY center, double zoom)
+    {
+        if (PlaceDragStandIn(packet, lease.Value, center, zoom) is not { } placement) return false;
+        var (source, placed, (scale, x, y), _) = placement;
+        if (lease.Value.Scene is not { } scene)
+        {
+            PresentationRenderer.Render(packet with
+            {
+                Source = source, Destination = placed, Overlay = null, OverlayPlan = null, WheelOverlay = null,
+            }, lease, canvas);
+        }
+        else
+        {
+            // Subregions require an identity canvas at their raster zoom and DPI.
+            // Record their draw commands in physical pixels, then place them as a unit.
+            using var recorder = new SKPictureRecorder();
+            var metrics = packet.Viewport.Metrics;
+            var physical = metrics.PhysicalSize;
+            scene.Draw(recorder.BeginRecording(SKRect.Create((float)physical.Width, (float)physical.Height)),
+                packet.Viewport);
+            using var picture = recorder.EndRecording();
+            var save = canvas.Save();
+            try
+            {
+                var size = packet.Position.LogicalSize;
+                canvas.ClipRect(SKRect.Create((float)size.Width, (float)size.Height));
+                canvas.ClipRect(placed.ToSkia());
+                canvas.Translate((float)x, (float)y);
+                canvas.Scale((float)(scale / metrics.DeviceScale));
+                canvas.DrawPicture(picture);
+            }
+            finally { canvas.RestoreToCount(save); }
+        }
         return true;
     }
 
@@ -770,15 +850,11 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     {
         if (images.Scene is not null || images.IsBackgroundOnly || packet.Position.Zoom != zoom
             || images.SourcePreview is not null && SourceOf(packet)?.Overlays.Count != 0) return null;
-        var source = packet.Source;
-        if (source.Width <= 0 || source.Height <= 0) return null;
-        var sx = packet.Destination.Width / source.Width;
-        var sy = packet.Destination.Height / source.Height;
+        if (WholeRaster(packet, images.Geometry) is not { } raster) return null;
         var whole = packet with
         {
-            Source = new(0, 0, images.Geometry.Width, images.Geometry.Height),
-            Destination = new(packet.Destination.X - source.X * sx, packet.Destination.Y - source.Y * sy,
-                images.Geometry.Width * sx, images.Geometry.Height * sy),
+            Source = raster.Source,
+            Destination = raster.Destination,
             InertiaSceneCoverage = null,
         };
         if (whole.MoveMapOnly(center) is not { } moved) return null;
@@ -786,6 +862,19 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         var size = packet.Position.LogicalSize;
         return double.IsFinite(rect.X) && double.IsFinite(rect.Y) && rect.X <= 0 && rect.Y <= 0
             && rect.X + rect.Width >= size.Width && rect.Y + rect.Height >= size.Height ? moved : null;
+    }
+
+    private static (PresentationRect Source, PresentationRect Destination)? WholeRaster(
+        PresentationPacket packet, SKImage geometry)
+    {
+        var source = packet.Source;
+        if (source.Width <= 0 || source.Height <= 0) return null;
+        var destination = packet.Destination;
+        var sx = destination.Width / source.Width;
+        var sy = destination.Height / source.Height;
+        return (new(0, 0, geometry.Width, geometry.Height),
+            new(destination.X - source.X * sx, destination.Y - source.Y * sy,
+                geometry.Width * sx, geometry.Height * sy));
     }
 
     private void DropIncompatibleTouchDraw(PresentationPacket? replacement)
@@ -1016,15 +1105,15 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private double MovedStandInCoverage(PresentationHoldTarget? hold)
     {
-        // DrawStandIn can fall back to its original placement. Only the
-        // successful move counts as coverage at the hold camera.
         if (hold is not { Center: { } center, Zoom: { } zoom }) return 0;
         PresentationPacket? standIn;
         lock (_standInGate) standIn = _standIn;
         if (standIn is null || !SuitsHold(standIn, hold)) return 0;
         using var held = standIn.Images.TryAcquire();
-        return held is not null && !IsReleased(held.Value)
-            && MoveMapOnlyCovering(standIn, held.Value, center, zoom) is not null ? 1 : 0;
+        if (held is null || held.Value.IsBackgroundOnly || IsReleased(held.Value)) return 0;
+        if (hold.FollowsDrag) return PlaceDragStandIn(standIn, held.Value, center, zoom)?.Coverage ?? 0;
+        // Outside a drag only the whole-viewport move counts at the hold camera.
+        return MoveMapOnlyCovering(standIn, held.Value, center, zoom) is not null ? 1 : 0;
     }
 
     internal Action? BeforeLateSingleDrawForTesting { get; set; }

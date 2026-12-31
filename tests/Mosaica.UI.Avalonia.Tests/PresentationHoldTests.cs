@@ -2,6 +2,7 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using Mosaica.Rendering.Skia;
 using SkiaSharp;
 
 namespace Mosaica.UI.Avalonia.Tests;
@@ -333,6 +334,86 @@ public sealed partial class PresentationHandlerTests
         return Task.CompletedTask;
     });
 
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task DragHoldScalesTheHeldTileSubregionsAtTheirOriginalRasterZoom() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        var tile = new TilePlacement(new TileId(11, 1024, 1024), 0);
+        var layout = new TileSubregionLayout(12, 11, 1, 0, 0);
+        var center = TileGrid.TileLocalToWorld(new TileLocalPoint(128, 128), new TileGeometryContext(tile, 512));
+        using var bitmap = new SKBitmap(layout.PixelWidth, layout.PixelHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
+        bitmap.Erase(SKColors.Red);
+        using var image = new SharedTileImage(SKImage.FromBitmap(bitmap));
+        using var scene = SkiaTileImageScene.TryCreateSubregions([new(image.Acquire(), tile, layout)], new TileSceneBudget())!;
+        var handler = HoldHandler([]);
+        var basis = SplitPacket(1, 64, new(0, 0, 64, 64), overlays: false);
+        var packet = basis with
+        {
+            Images = new(PresentationImages.Create(scene)),
+            Position = Position with { Center = center },
+            Viewport = new(new CameraState(center, 12, 0, Insets.Zero), basis.Viewport.Metrics),
+        };
+        try
+        {
+            handler.Apply(new PresentationMessage(packet.Stamp, packet));
+            Assert.Equal(SKColors.Red, Pixel(handler, 2));
+            var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, 12));
+            var east = new WorldXY(center.X + 20 * resolution, center.Y);
+            handler.Apply(HoldEmpty(2, Hold(1, packet, east, 11) with { FollowsDrag = true }));
+            Assert.Equal(SKColors.White, Pixel(handler, 2, y: 32));
+            Assert.Equal(SKColors.Red, Pixel(handler, 20, y: 32));
+            Assert.Equal(SKColors.White, Pixel(handler, 50, y: 32));
+        }
+        finally { handler.ReleaseStandIn(); packet.Images.Close(); basis.Images.Close(); }
+        return Task.CompletedTask;
+    });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task DragHoldDrawsRasterPaddingAfterTheOriginalCropLeavesTheViewport() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        var handler = HoldHandler([]);
+        var packet = SplitPacket(1, 128, new(32, 32, 64, 64), overlays: false);
+        try
+        {
+            handler.Apply(new PresentationMessage(packet.Stamp, packet));
+            Assert.Equal(SKColors.Red, Pixel(handler, 12));
+            var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, Position.Zoom));
+            var east = new WorldXY(Position.Center.X + 72 * resolution, Position.Center.Y);
+            handler.Apply(HoldEmpty(2, Hold(1, packet, east, Position.Zoom) with { FollowsDrag = true }));
+            Assert.Equal(SKColors.Blue, Pixel(handler, 12));
+            Assert.Equal(SKColors.White, Pixel(handler, 28));
+        }
+        finally { handler.ReleaseStandIn(); packet.Images.Close(); }
+        return Task.CompletedTask;
+    });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task DragHoldKeepsGreaterCoverageThanALateSingle() => Stage1AcceptanceTests.RunOnUiThread(() =>
+    {
+        var handler = HoldHandler([]);
+        var packet = SplitPacket(1, 64, new(0, 0, 64, 64), overlays: false);
+        var late = SplitPacket(3, 64, new(0, 0, 64, 64), overlays: false);
+        try
+        {
+            handler.Apply(new PresentationMessage(packet.Stamp, packet));
+            Assert.Equal(SKColors.Red, Pixel(handler, 2));
+            var resolution = 2 * WebMercator.WorldExtentMeters / (512 * Math.Pow(2, Position.Zoom));
+            var east = new WorldXY(Position.Center.X + 8 * resolution, Position.Center.Y);
+            var target = new ViewportSnapshot(new CameraState(east, Position.Zoom, 0, Insets.Zero), packet.Viewport.Metrics);
+            handler.Apply(HoldEmpty(2, Hold(1, packet, east, Position.Zoom) with { FollowsDrag = true }));
+            // Held raster covers x=0..56. The late raster overlaps only x=56..64.
+            var lateCenter = new WorldXY(east.X + 56 * resolution, east.Y);
+            late = late with { Viewport = new(new CameraState(lateCenter, Position.Zoom, 0, Insets.Zero), late.Viewport.Metrics) };
+            handler.SetLateSingle(new(late, (1, 1)), target);
+            Assert.Equal(SKColors.Red, Pixel(handler, 2));
+            Assert.Equal(SKColors.White, Pixel(handler, 60));
+        }
+        finally { handler.SetLateSingle(null); handler.ReleaseStandIn(); late.Images.Close(); packet.Images.Close(); }
+        return Task.CompletedTask;
+    });
+
     private static PresentationPacket SplitPacket(int revision, int size, PresentationRect source, bool overlays)
     {
         var scale = size / 64.0;
@@ -356,13 +437,13 @@ public sealed partial class PresentationHandlerTests
         return new(new(revision, revision), new(images), source, new(0, 0, 64, 64), shown, snapshot, attribution, Position);
     }
 
-    private static SKColor Pixel(PresentationHandler handler, int x)
+    private static SKColor Pixel(PresentationHandler handler, int x, int y = 2)
     {
         using var surface = SKSurface.Create(new SKImageInfo(64, 64))!;
         surface.Canvas.Clear(SKColors.White);
         Assert.True(handler.Render(surface.Canvas));
         using var image = surface.Snapshot();
         using var bitmap = SKBitmap.FromImage(image);
-        return bitmap.GetPixel(x, 2);
+        return bitmap.GetPixel(x, y);
     }
 }

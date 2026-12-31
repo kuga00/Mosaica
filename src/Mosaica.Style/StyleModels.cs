@@ -774,7 +774,24 @@ internal sealed record CompiledBackground(string Id, int DocumentLayerIndex, dou
     }
 }
 
-internal readonly record struct BackgroundPaint(StyleColor Color, double Opacity);
+internal readonly record struct BackgroundPaint(StyleColor Color, double Opacity)
+{
+    internal static StyleColor? GetOpaqueFill(IReadOnlyList<BackgroundPaint>? backgrounds)
+    {
+        if (backgrounds is null) return null;
+        // The topmost visible paint must cover all lower layers by itself.
+        for (var i = backgrounds.Count - 1; i >= 0; i--)
+        {
+            var background = backgrounds[i];
+            var color = background.Color;
+            // Match the effective alpha in SkiaBackgroundRenderer.Draw.
+            var alpha = (byte)Math.Clamp(Math.Round(color.A * background.Opacity), 0, 255);
+            if (alpha == 0) continue;
+            return alpha == 255 ? new StyleColor(color.R, color.G, color.B, 255) : null;
+        }
+        return null;
+    }
+}
 
 /// <summary>An immutable style compiled from the validated minimal subset of MapLibre Style JSON.</summary>
 internal sealed class CompiledStyle

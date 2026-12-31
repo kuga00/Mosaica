@@ -3,12 +3,14 @@ using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
 using Avalonia.Rendering;
 using Avalonia.VisualTree;
 using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using Mosaica.Style;
 using Avalonia.Threading;
 
 namespace Mosaica.UI.Avalonia;
@@ -698,6 +700,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     }
 
     private int _presentationRenderDepth;
+    private ImmutableSolidColorBrush? _opaqueBackgroundBrush;
 
     /// <summary>Draws the current map into the drawing context supplied by Avalonia.</summary>
     public override void Render(DrawingContext context)
@@ -725,9 +728,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         Interlocked.Increment(ref _renderPassCount);
         QueuePresentationViewportSync();
         base.Render(context);
+        var frameOwner = _adapterFrameOwner;
+        var background = BackgroundPaint.GetOpaqueFill(frameOwner?.Frame.Backgrounds);
         // Drawing a background also keeps the control hit-testable in headless
         // and desktop composition paths.
-        context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
+        context.FillRectangle(GetBackgroundBrush(background), new Rect(Bounds.Size));
 
         if (TryRenderPresentationAdapter(context))
         {
@@ -735,6 +740,26 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             if (!HasCompositionPresentationForTesting) RenderAttributionOverlay(context);
             else QueueCompositionAttributionInvalidation();
         }
+
+        // Compare the final accepted frame after any presentation rollback.
+        // Avalonia requires invalidation to happen outside the render callback.
+        if (!ReferenceEquals(frameOwner, _adapterFrameOwner)
+            && background != BackgroundPaint.GetOpaqueFill(_adapterFrameOwner?.Frame.Backgrounds))
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_disposed) RequestAdapterInvalidateSafe();
+            });
+        }
+    }
+
+    private IBrush GetBackgroundBrush(StyleColor? background)
+    {
+        if (background is not { } paint) return Brushes.Transparent;
+        var color = Color.FromRgb(paint.R, paint.G, paint.B);
+        if (_opaqueBackgroundBrush?.Color != color)
+            _opaqueBackgroundBrush = new ImmutableSolidColorBrush(color);
+        return _opaqueBackgroundBrush;
     }
 
     private IPointer? _doubleClickPointer;

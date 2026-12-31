@@ -2,6 +2,27 @@ namespace Mosaica.Style.Tests;
 
 public sealed class BackgroundStyleTests
 {
+    [Theory]
+    [InlineData(null, null, null)]
+    [InlineData(1.0, null, 10)]
+    [InlineData(0.5, null, null)]
+    [InlineData(0.5, 1.0, 20)]
+    [InlineData(1.0, 0.5, null)]
+    [InlineData(1.0, 0.5 / 255, 10)] // Alpha rounds to zero.
+    [InlineData(254.5 / 255, null, null)] // Alpha rounds to 254.
+    [InlineData(254.6 / 255, null, 10)] // Alpha rounds to 255.
+    public void OpaqueBackgroundFillUsesTopmostVisiblePaint(double? bottomOpacity,
+        double? topOpacity, int? expectedRed)
+    {
+        var backgrounds = new List<BackgroundPaint>();
+        if (bottomOpacity is { } bottom)
+            backgrounds.Add(new BackgroundPaint(new StyleColor(10, 2, 3, 255), bottom));
+        if (topOpacity is { } top)
+            backgrounds.Add(new BackgroundPaint(new StyleColor(20, 2, 3, 255), top));
+        StyleColor? expected = expectedRed is { } red ? new StyleColor((byte)red, 2, 3, 255) : null;
+        Assert.Equal(expected, BackgroundPaint.GetOpaqueFill(backgrounds));
+    }
+
     [B1OptInFact]
     public void RealFixtureBackgroundEndpointsMatchOriginalJson()
     {

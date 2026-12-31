@@ -3447,8 +3447,7 @@ public sealed partial class MapControl
         }
         var offset = PanPreviewOffset(preview.Viewport, desiredCenter);
         var imageRect = PanPreviewDrawOperation.ImageRect(preview, offset, Bounds.Size);
-        return imageRect.Right > 0 && imageRect.Bottom > 0
-            && imageRect.X < Bounds.Width && imageRect.Y < Bounds.Height;
+        return PreviewIntersectsViewport(imageRect, Bounds.Size);
     }
 
     private bool PanPreviewMatches(ViewportSnapshot viewport) =>
@@ -3548,16 +3547,8 @@ public sealed partial class MapControl
         // The preview is an image at its captured zoom. While a relative
         // zoom is pending, keep showing the moved image at that same scale
         // until a complete frame for the new camera is admitted.
-        var target = new ViewportSnapshot(CreateCamera(desired, source.Camera.Zoom), source.Metrics);
-        var sourceProjector = new ScreenProjector(source);
-        var targetProjector = new ScreenProjector(target);
-        var oldCenter = source.Camera.CenterWorld;
-        var original = sourceProjector.Project(new RenderInputPoint.World(oldCenter));
-        var worldWidth = 2.0 * WebMercator.WorldExtentMeters;
-        var turns = Math.Round((target.Camera.CenterWorld.X - oldCenter.X) / worldWidth);
-        var moved = targetProjector.Project(new RenderInputPoint.World(
-            new WorldXY(oldCenter.X + turns * worldWidth, oldCenter.Y)));
-        return new Point(moved.X - original.X, moved.Y - original.Y);
+        var offset = PanImagePlacement.Translation(source, desired);
+        return new Point(offset.X, offset.Y);
     }
 
     private enum PressPreviewPreparation { Ready, Unavailable, Aborted }

@@ -263,6 +263,7 @@ public sealed partial class MapControl
     {
         var offset = PanPreviewOffset(viewport, center);
         var size = viewport.Metrics.LogicalSize;
+        // Preserve the addition order because rounding can change edge intersection.
         return offset.X + (size.Width + Bounds.Width) / 2 > 0
             && offset.X - (size.Width - Bounds.Width) / 2 < Bounds.Width
             && offset.Y + (size.Height + Bounds.Height) / 2 > 0

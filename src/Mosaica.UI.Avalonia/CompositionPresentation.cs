@@ -645,7 +645,7 @@ public sealed partial class MapControl
     // The same positive-area intersection used by RenderPanPreview. A partial
     // preview remains visible on ordinary release; a disjoint/touching one does not.
     private static bool PreviewIntersectsViewport(Rect rect, Size size) =>
-        rect.Right > 0 && rect.Bottom > 0 && rect.X < size.Width && rect.Y < size.Height;
+        PanImagePlacement.OverlapsViewport(rect.X, rect.Y, rect.Width, rect.Height, new SizeD(size.Width, size.Height));
 
     private void ReframeCompositionMetrics(SizeD size, double dpi)
     {

@@ -28,12 +28,12 @@ public sealed partial class MapControl
         if (_singlePendingInput != result.InputSequence) return;
         _singlePendingInput = null;
         var work = _separatedFrameWork ?? _readySingleWork;
-        if (work is { Lifetime.IsSeparated: false }
+        if (work is { Lifetime.IsSeparated: false, IsLateAssembly: false }
             && (!IsSeparatedWorkCurrent(work)
                 || result.Outcome == HostingInputOriginOutcome.Changed
-                    && (work.Candidate.Snapshot.Revision != result.Revision
-                        || work.Candidate.Snapshot.Camera != result.Camera
-                        || work.Candidate.Snapshot.Viewport != result.Viewport)))
+                    && (work.Snapshot.Revision != result.Revision
+                        || work.Snapshot.Camera != result.Camera
+                        || work.Snapshot.Viewport != result.Viewport)))
             InvalidateSeparatedFrameGeneration();
         else if (_pairCapacityIsSingle && _pairCapacityCandidate is { } waiting
             && (!IsSingleCapacityCandidateCurrent()
@@ -81,14 +81,15 @@ public sealed partial class MapControl
         Size Bounds, double Scale);
 
     private sealed class SeparatedFrameWork(
-        AvaloniaMapPresentationAdapter adapter, AdapterFrameCandidate candidate,
-        AcceptedFrameLifetime lifetime, AcceptedFrameReference owner, PairRequest request,
-        Size bounds, double scale)
+        AvaloniaMapPresentationAdapter adapter, AcceptedFrameLifetime lifetime, AcceptedFrameReference owner,
+        Size bounds, double scale, MapSnapshot snapshot, AdapterFrameCandidate? candidate = null, PairRequest? request = null)
     {
+        internal bool IsLateAssembly { get; } = candidate is null;
         internal AvaloniaMapPresentationAdapter Adapter { get; } = adapter;
-        internal AdapterFrameCandidate Candidate { get; } = candidate;
+        internal AdapterFrameCandidate Candidate { get; } = candidate!;
+        internal MapSnapshot Snapshot { get; } = snapshot;
         internal AcceptedFrameLifetime Lifetime { get; } = lifetime;
-        internal PairRequest Request { get; } = request;
+        internal PairRequest? Request { get; } = request;
         internal Size Bounds { get; } = bounds;
         internal double Scale { get; } = scale;
         internal AcceptedFrameReference? Owner = owner;
@@ -104,11 +105,13 @@ public sealed partial class MapControl
 
     internal Task? SeparatedFrameTaskForTesting => _separatedFrameWork?.Task;
     internal (Task? Task, MapCamera Camera)? SeparatedWorkForTesting =>
-        _separatedFrameWork is { } work ? (work.Task, work.Candidate.Snapshot.Camera) : null;
+        _separatedFrameWork is { } work ? (work.Task, work.Snapshot.Camera) : null;
     internal bool SeparatedFramePendingForTesting => _separatedFrameWork is not null;
     internal long SeparatedPixelsForTesting => _separatedImageBudget.Used;
     internal Action<AcceptedFrameLifetime>? BeforeSeparatedGenerationForTesting { get; set; }
     internal Action<AcceptedFrameLifetime>? BeforeSingleGenerationForTesting { get; set; }
+    internal Action<MultiSourceMapFrame>? LateFrameOfferedForTesting { get; set; }
+    internal Action<Func<bool>>? BeforeLateAssemblyRenderForTesting { get; set; }
     // Explicit direct-render seam for tests of the legacy lazy raster. Never
     // enabled by an application, capacity decision or worker failure.
     internal bool DirectAdapterFramesForTesting { get; set; }
@@ -168,7 +171,7 @@ public sealed partial class MapControl
         // apply must not cancel a Single which already consumed that sequence.
         var single = _separatedFrameWork ?? _readySingleWork;
         if (single is { Lifetime.IsSeparated: false }
-            && (preserveSingle || reappliedSnapshot is not null && ReferenceEquals(single.Candidate.Snapshot, reappliedSnapshot))
+            && (preserveSingle || reappliedSnapshot is not null && ReferenceEquals(single.Snapshot, reappliedSnapshot))
             && IsSeparatedWorkCurrent(single)) return;
         var keepWaitingSingle = IsSingleCapacityCandidateCurrent()
             && (preserveSingle || reappliedSnapshot is not null
@@ -193,6 +196,12 @@ public sealed partial class MapControl
             Interlocked.Exchange(ref _pairCapacityCandidate, null)?.Frame.Dispose();
             lock (_pairLifecycleGate) UpdatePairShutdownSubscriptionLocked();
             return false;
+        }
+        if (_separatedFrameWork is { IsLateAssembly: true } late)
+        {
+            if (!_isPanning) late.Invalid = true;
+            if (!touchOnly) RenderRetainedOrPanPreview(context);
+            return true;
         }
         if (_pairCapacityVersion == _separatedImageBudget.ReleaseVersion)
         {
@@ -263,7 +272,13 @@ public sealed partial class MapControl
             return true;
         }
         if (_panBufferWork is not null || _separatedFrameWork is not null)
-        { StorePairCapacityCandidate(candidate, single: !pair); return true; }
+        {
+            if (!_isPanning && _separatedFrameWork is { IsLateAssembly: true } late
+                && _presentationAdapter!.IsSeparatedFrameCurrent(candidate.Identity))
+                late.Invalid = true;
+            StorePairCapacityCandidate(candidate, single: !pair);
+            return true;
+        }
         var touchReservation = forceSingle ? TouchImageReservation() : null;
         var capacityKey = (pixels, Bounds.Size, GetRenderScaling(),
             (object?)_adapterFrameOwner?.ImageReservation, (object?)_panPreviewImage?.ImageReservation,
@@ -295,15 +310,15 @@ public sealed partial class MapControl
         }
         var releaseVersion = _separatedImageBudget.ReleaseVersion;
         var requestedPixels = checked((pair ? 4 : 2) * pixels);
-        var reservation = forceSingle ? _separatedImageBudget.TryReserve(requestedPixels)
-            : _separatedImageBudget.TryReserveForPresentation(requestedPixels);
-        if (forceSingle && reservation is null && _compositionHandler?.SetLateSingle(null) == true)
+        var reservation = _separatedImageBudget.TryReserve(requestedPixels);
+        if (reservation is null && _compositionHandler?.SetLateSingle(null) == true)
         {
-            // Touch still needs its borrowed raster while the final image is
-            // generated. Reclaim only the optional late Single.
+            // Preserve the display's other retained images when reclaiming a late Single.
             releaseVersion = _separatedImageBudget.ReleaseVersion;
             reservation = _separatedImageBudget.TryReserve(requestedPixels);
         }
+        if (reservation is null && !forceSingle)
+            reservation = _separatedImageBudget.TryReserveForPresentation(requestedPixels);
         if (reservation is null)
         {
             _pairCapacityVersion = releaseVersion;
@@ -318,8 +333,14 @@ public sealed partial class MapControl
         SetImageGenerationState(ImageGenerationState.None);
         _pairAttempt = candidate.Identity;
         var lifetime = new AcceptedFrameLifetime(candidate.Frame, _separatedImageBudget, reservation, pair);
-        var work = new SeparatedFrameWork(_presentationAdapter!, candidate, lifetime,
-            lifetime.AcquireOwnerReference(), request, Bounds.Size, GetRenderScaling());
+        var work = new SeparatedFrameWork(_presentationAdapter!, lifetime, lifetime.AcquireOwnerReference(),
+            Bounds.Size, GetRenderScaling(), candidate.Snapshot, candidate, request);
+        StartImageFrameWork(work);
+        return true;
+    }
+
+    private void StartImageFrameWork(SeparatedFrameWork work)
+    {
         lock (_pairLifecycleGate)
         {
             if (_pairDispatcherTerminal) work.Invalid = true;
@@ -336,7 +357,6 @@ public sealed partial class MapControl
             try { completionDispatcher.Post(() => { if (!_disposed && !_pairDispatcherTerminal) RequestAdapterInvalidate(); }); }
             catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e)) { }
         }, TaskScheduler.Default);
-        return true;
     }
 
     private bool IsSingleCapacityCandidateCurrent() => _pairCapacityIsSingle
@@ -363,11 +383,11 @@ public sealed partial class MapControl
     private void PreserveReadyImageForSinglePan()
     {
         var work = _separatedFrameWork ?? _readySingleWork;
-        if (work is null || work.Lifetime.IsSeparated || _panPreviewImage is not null
+        if (work is null || work.IsLateAssembly || work.Lifetime.IsSeparated || _panPreviewImage is not null
             || _adapterFrameOwner?.HasReadyImages != true || _adapterAcceptedSnapshot is not { } prior
-            || !ReferenceEquals(prior.Content, work.Candidate.Snapshot.Content)
-            || !prior.Overlays.SequenceEqual(work.Candidate.Snapshot.Overlays)
-            || prior.Viewport.DeviceScale != work.Candidate.Snapshot.Viewport.DeviceScale) return;
+            || !ReferenceEquals(prior.Content, work.Snapshot.Content)
+            || !prior.Overlays.SequenceEqual(work.Snapshot.Overlays)
+            || prior.Viewport.DeviceScale != work.Snapshot.Viewport.DeviceScale) return;
         using var pin = _adapterFrameOwner.TryAcquirePresentationReference();
         if (pin is null) return;
         try
@@ -375,7 +395,7 @@ public sealed partial class MapControl
             var preview = PanPreviewImage.TryCaptureReady(pin, prior);
             if (preview is null) return;
             SetPanPreviewImage(preview);
-            _panPreviewVisualCenter = work.Candidate.Snapshot.Camera.Center;
+            _panPreviewVisualCenter = work.Snapshot.Camera.Center;
         }
         catch (InvalidOperationException) { /* Preserve the accepted owner if capture capacity is unavailable. */ }
     }
@@ -397,29 +417,93 @@ public sealed partial class MapControl
         { Interlocked.Exchange(ref _pairBudgetNotificationPending, 0); }
     }
 
-    private bool IsSeparatedWorkCurrent(SeparatedFrameWork work) => !_pairDispatcherTerminal && !work.Invalid && !_disposed
+    private void OfferLateFrame(FrameAcquisition source, MultiSourceMapFrame frame, MapSnapshot snapshot) =>
+        _ = DispatchLateFrameAsync(source, frame, snapshot);
+
+    private async Task DispatchLateFrameAsync(FrameAcquisition source, MultiSourceMapFrame frame, MapSnapshot snapshot)
+    {
+        var dispatcher = SeparatedDispatcher;
+        MultiSourceMapFrame? pending = frame;
+        try
+        {
+            if (dispatcher.HasShutdownStarted) return;
+            await dispatcher.InvokeAsync(() =>
+            {
+                if (Interlocked.Exchange(ref pending, null) is not { } offered) return;
+                var taken = false;
+                try
+                {
+                    LateFrameOfferedForTesting?.Invoke(offered);
+                    taken = TryStartLateAssembly(source, offered, snapshot);
+                }
+                finally { if (!taken) offered.Dispose(); }
+            }).ConfigureAwait(false);
+        }
+        catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e)) { }
+        finally { Interlocked.Exchange(ref pending, null)?.Dispose(); }
+    }
+
+    private bool TryStartLateAssembly(FrameAcquisition source, MultiSourceMapFrame frame, MapSnapshot snapshot)
+    {
+        if (_separatedFrameWork is not null || _readySingleWork is not null || _pairCapacityCandidate is not null
+            || _panBufferWork is not null || _pendingProgressCandidate is not null
+            || _temporaryWork is not null || _waitingTemporary is not null
+            || _touchDisplay is not null || _touchAcquisition is not null || _panInertia is not null
+            || _wheelFrameAcquisition is not null || _wheelAcquisitionTarget is not null
+            || _heldFrameAcquisition is { } held && !ReferenceEquals(held, source)
+            || _frameAcquisition is { } acquiring && !ReferenceEquals(acquiring, source)
+            || _adapterTransferInProgress || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active }
+            || DirectAdapterFramesForTesting || _compositionHandler is null
+            || !CanShowLateAssembly(source.Adapter, snapshot, source.Bounds, source.Scale))
+            return false;
+
+        var metrics = frame.Viewport.Metrics;
+        if (metrics.DeviceScale != source.Scale || metrics.LogicalSize.Width < source.Bounds.Width
+            || metrics.LogicalSize.Height < source.Bounds.Height
+            || !RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width, metrics.LogicalSize.Height,
+                metrics.DeviceScale, out var pixels)
+            || pixels > RetainedImageBudget.MaxImagePixels
+            || _separatedImageBudget.TryReserve(checked(2 * pixels)) is not { } reservation)
+            return false;
+
+        var lifetime = new AcceptedFrameLifetime(frame, _separatedImageBudget, reservation, separated: false);
+        StartImageFrameWork(new(source.Adapter, lifetime, lifetime.AcquireOwnerReference(), source.Bounds, source.Scale, snapshot));
+        return true;
+    }
+
+    private bool CanShowLateAssembly(AvaloniaMapPresentationAdapter adapter, MapSnapshot basis, Size bounds, double scale) =>
+        !_disposed && !_pairDispatcherTerminal && !SeparatedDispatcher.HasShutdownStarted && this.IsAttachedToVisualTree()
+        && _presentationMode == MapPresentationMode.AdapterLive && ReferenceEquals(adapter, _presentationAdapter)
+        && adapter.IsInputEnabled && Bounds.Size == bounds && GetRenderScaling() == scale
+        && adapter.SnapshotForPanRelease is { IsRunning: true } current && SamePreviewInputs(basis, current)
+        && !(_adapterFrameIdentity?.IsComplete == true && _adapterAcceptedSnapshot is { } accepted
+            && accepted.Camera == basis.Camera && SamePreviewInputs(accepted, basis));
+
+    private bool IsSeparatedWorkCurrent(SeparatedFrameWork work) => !work.IsLateAssembly && !_pairDispatcherTerminal && !work.Invalid && !_disposed
         && this.IsAttachedToVisualTree() && (!work.Lifetime.IsSeparated || !_isPanning && _panPreviewImage is null)
         && _presentationMode == MapPresentationMode.AdapterLive
         && ReferenceEquals(work.Adapter, _presentationAdapter) && Bounds.Size == work.Bounds
         && GetRenderScaling() == work.Scale && work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity);
 
-    private bool CanKeepLateSingle(SeparatedFrameWork work) =>
-        !_pairDispatcherTerminal && !work.Invalid && !_disposed && this.IsAttachedToVisualTree()
+    private bool CanKeepLateSingle(SeparatedFrameWork work) => work.IsLateAssembly
+        ? !work.Invalid && CanShowLateAssembly(work.Adapter, work.Snapshot, work.Bounds, work.Scale)
+        : !_pairDispatcherTerminal && !work.Invalid && !_disposed && this.IsAttachedToVisualTree()
         && !work.Lifetime.IsSeparated && work.Candidate.Identity.IsComplete
         && _presentationMode == MapPresentationMode.AdapterLive
         && ReferenceEquals(work.Adapter, _presentationAdapter) && work.Adapter.IsInputEnabled
         && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale
         && work.Adapter.SnapshotForPanRelease is { IsRunning: true } snapshot
-        && SamePreviewInputs(work.Candidate.Snapshot, snapshot)
+        && SamePreviewInputs(work.Snapshot, snapshot)
         && !(_adapterFrameIdentity?.IsComplete == true && _adapterAcceptedSnapshot is { } accepted
-            && accepted.Camera == work.Candidate.Snapshot.Camera && SamePreviewInputs(accepted, work.Candidate.Snapshot));
+            && accepted.Camera == work.Snapshot.Camera && SamePreviewInputs(accepted, work.Snapshot));
 
     private void RetireIncompatibleLateSingles(MapSnapshot? snapshot, ViewportMetrics surface)
     {
         bool Compatible(SeparatedFrameWork work) =>
-            snapshot is { IsRunning: true } && SamePreviewInputs(work.Candidate.Snapshot, snapshot)
+            snapshot is { IsRunning: true } && SamePreviewInputs(work.Snapshot, snapshot)
             && surface == new ViewportMetrics(new SizeD(work.Bounds.Width, work.Bounds.Height), work.Scale);
-        if (_separatedFrameWork is { Lifetime.IsSeparated: false, Candidate.Identity.IsComplete: true } running && !Compatible(running))
+        if (_separatedFrameWork is { Lifetime.IsSeparated: false } running
+            && (running.IsLateAssembly || running.Candidate.Identity.IsComplete) && !Compatible(running))
             running.Invalid = true;
         if (_readySingleWork is { Candidate.Identity.IsComplete: true } ready && !Compatible(ready)) FinishSeparatedFrame(ready);
         if (_compositionHandler?.RetireIncompatibleLateSingle(snapshot, surface) == true)
@@ -429,7 +513,7 @@ public sealed partial class MapControl
     private void PublishLateSingle(SeparatedFrameWork work)
     {
         if (!CanKeepLateSingle(work) || _compositionHandler is not { } handler) return;
-        var snapshot = work.Candidate.Snapshot;
+        var snapshot = work.Snapshot;
         var target = GetInputViewport();
         var source = work.Lifetime.Frame.Viewport;
         // A tile invalidation alone does not make an obsolete raster a camera fallback.
@@ -440,8 +524,8 @@ public sealed partial class MapControl
             default, source, snapshot, snapshot.Attribution,
             new(source.Camera.CenterWorld, source.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale))
         { VisualOnly = true, MarkerImages = markers };
-        var identity = work.Candidate.Identity;
-        handler.SetLateSingle(new(packet, (identity.SubmissionRevision, identity.InvalidationSequence)),
+        var frame = work.Lifetime.Frame;
+        handler.SetLateSingle(new(packet, (frame.SubmissionRevision, frame.InvalidationSequence), frame.IsComplete),
             _panInertia is null ? target : null);
         RequestLateSingleDraw();
     }
@@ -473,10 +557,15 @@ public sealed partial class MapControl
                     if (work.Lifetime.IsSeparated) BeforeSeparatedGenerationForTesting?.Invoke(work.Lifetime);
                     else BeforeSingleGenerationForTesting?.Invoke(work.Lifetime);
                     if (work.Lifetime.IsSeparated) work.Lifetime.GenerateSeparatedImages(() => work.Invalid);
-                    else work.Lifetime.GenerateSingleImage(() => work.Invalid);
+                    else work.Lifetime.GenerateSingleImage(() => work.Invalid,
+                        work.IsLateAssembly ? BeforeLateAssemblyRenderForTesting : null);
                 }).ConfigureAwait(false);
             }
-            catch (ObsoleteFrameRenderException) { work.Aborted = true; }
+            catch (ObsoleteFrameRenderException)
+            {
+                if (work.IsLateAssembly) return;
+                work.Aborted = true;
+            }
             catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e)) { work.Error = e; }
             await SeparatedDispatcher.InvokeAsync(() =>
             {
@@ -484,12 +573,11 @@ public sealed partial class MapControl
                 if (!ReferenceEquals(_separatedFrameWork, work)) return;
                 if (work.Error is { } error)
                 {
-                    if (_pairRequest == work.Request) _pairFaultSuppressed = true;
-                    work.Adapter.RecordRenderStageFault(error);
+                    RecordImageWorkFault(work, error);
                     if (error is not OperationCanceledException && IsSeparatedWorkCurrent(work))
-                        ObserveMapLoadResult(work.Candidate.Snapshot, MapLoadState.Failed, [new(MapLoadFailureKind.Rendering)],
+                        ObserveMapLoadResult(work.Snapshot, MapLoadState.Failed, [new(MapLoadFailureKind.Rendering)],
                             () => ReferenceEquals(_presentationAdapter, work.Adapter) && work.Adapter.IsLoadObservationCurrent(
-                                work.Candidate.Snapshot, work.Candidate.Identity.SessionGeneration,
+                                work.Snapshot, work.Candidate.Identity.SessionGeneration,
                                 work.Candidate.Identity.SubmissionRevision, work.Candidate.Identity.InvalidationSequence));
                 }
                 if (!work.Aborted && work.Error is null && IsSeparatedWorkCurrent(work))
@@ -513,8 +601,7 @@ public sealed partial class MapControl
         catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e))
         {
             work.Invalid = true;
-            if (_pairRequest == work.Request) _pairFaultSuppressed = true;
-            work.Adapter.RecordRenderStageFault(e);
+            RecordImageWorkFault(work, e);
         }
         finally
         {
@@ -524,8 +611,7 @@ public sealed partial class MapControl
                 catch (Exception e) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(e))
                 {
                     work.Error ??= e;
-                    if (_pairRequest == work.Request) _pairFaultSuppressed = true;
-                    work.Adapter.RecordRenderStageFault(work.Error);
+                    RecordImageWorkFault(work, work.Error);
                 }
                 finally
                 {
@@ -554,6 +640,13 @@ public sealed partial class MapControl
                 }
             }
         }
+    }
+
+    private void RecordImageWorkFault(SeparatedFrameWork work, Exception error)
+    {
+        if (work.IsLateAssembly) return;
+        if (_pairRequest == work.Request) _pairFaultSuppressed = true;
+        work.Adapter.RecordRenderStageFault(error);
     }
 
     private void FinishSeparatedFrame(SeparatedFrameWork work)

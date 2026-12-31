@@ -85,7 +85,8 @@ public sealed partial class MapControl
             {
                 if (!work.IsValid) return;
                 BeforeHeldWorkerAcquisitionForTesting?.Invoke(work.Request);
-                var result = work.Adapter.TryAcquireRequestedCandidate(work.Request, out var rejectedBeforeSession);
+                var result = work.Adapter.TryAcquireRequestedCandidate(work.Request, out var rejectedBeforeSession,
+                    held || DirectAdapterFramesForTesting ? null : (frame, snapshot) => OfferLateFrame(work, frame, snapshot));
                 work.RejectedBeforeSession = rejectedBeforeSession;
                 work.Store(result);
                 if (!held && result is not null) OrdinaryCandidateBuiltForTesting?.Invoke(result);
@@ -134,6 +135,8 @@ public sealed partial class MapControl
         candidate = null;
         if (_heldFrameAcquisition is not { } work) return false;
         if (work.Task?.IsCompleted != true) return true;
+        if (_isPanning && work.IssuedIdentity is not null && _separatedFrameWork is { IsLateAssembly: true })
+            return true;
         var adapter = _presentationAdapter;
         var request = adapter?.GetAcquisitionRequest();
         if (request is null && ReferenceEquals(adapter, work.Adapter) && work.Adapter.IsInputEnabled)

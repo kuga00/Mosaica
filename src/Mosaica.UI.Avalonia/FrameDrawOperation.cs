@@ -92,7 +92,7 @@ internal sealed class AcceptedFrameLifetime
     internal bool IsWorkerImage => _imageBudget is not null;
     internal RetainedImageBudget.Reservation? ImageReservation => _imageReservation;
 
-    internal void GenerateSingleImage(Func<bool> isObsolete)
+    internal void GenerateSingleImage(Func<bool> isObsolete, Action<Func<bool>>? beforeRender = null)
     {
         lock (_renderGate)
         {
@@ -106,6 +106,7 @@ internal sealed class AcceptedFrameLifetime
                 FrameRenderObsolescence.Check(isObsolete);
                 using (var surface = SkiaRenderSurface.CreateOwned(Frame.Viewport.Metrics))
                 {
+                    beforeRender?.Invoke(isObsolete);
                     FrameRenderObsolescence.Check(isObsolete);
                     Frame.Render(surface, isObsolete);
                     surface.Canvas.Flush();

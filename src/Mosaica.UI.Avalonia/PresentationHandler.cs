@@ -33,7 +33,8 @@ internal sealed record PresentationHoldTarget(long Generation, MapSnapshot Basis
 
 internal readonly record struct PresentationHoldReplacement(long Generation, WorldXY Center, double Zoom);
 internal sealed record PresentationDrawn(PresentationStamp Stamp, PresentationPosition Position, PresentationPacket? Packet = null);
-internal sealed record LateSingleFrame(PresentationPacket Packet, (long Submission, long Invalidation) Order);
+internal sealed record LateSingleFrame(PresentationPacket Packet, (long Submission, long Invalidation) Order,
+    bool IsComplete = true);
 
 internal sealed class LateSingleRedraw
 {
@@ -942,7 +943,8 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         {
             if (terminal) _terminated = true;
             if (frame is not null && (_terminated || _ended
-                || _lateSingle is { } current && frame.Order.CompareTo(current.Order) < 0))
+                || _lateSingle is { } current && (frame.Order.CompareTo(current.Order) < 0
+                    || !frame.IsComplete && current.IsComplete && SameLateSingleInputs(frame.Packet, current.Packet))))
                 retired = frame;
             else
             {
@@ -954,6 +956,10 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         RetireOptionalTouchDraw(retired?.Packet);
         return retired is not null;
     }
+
+    private static bool SameLateSingleInputs(PresentationPacket left, PresentationPacket right) =>
+        left.Viewport.Camera == right.Viewport.Camera && left.Overlay is { } basis && right.Overlay is { } current
+        && MapControl.SamePreviewInputs(basis, current);
 
     internal bool RetireIncompatibleLateSingle(MapSnapshot? snapshot, ViewportMetrics surface)
     {

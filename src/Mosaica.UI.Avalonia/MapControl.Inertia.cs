@@ -245,6 +245,7 @@ public sealed partial class MapControl
         run.Handoff.Move(WebMercator.Project(visualCenter));
         Volatile.Write(ref _inertiaHandoff, run.Handoff);
         _panInertia = run;
+        if (_separatedFrameWork is { IsLateAssembly: true } late) late.Invalid = true;
         RefreshLateSingleTarget();
         // Carry the last pixels across an empty selection until the new run
         // actually draws. The new run owns their motion from this point on.

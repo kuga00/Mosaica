@@ -84,6 +84,87 @@ public sealed class SameCoverageSessionTests
 
     [Trait("Category", "E2E")]
     [Theory]
+    [InlineData("camera")]
+    [InlineData("missing")]
+    [InlineData("style")]
+    [InlineData("data")]
+    [InlineData("stop")]
+    [InlineData("dispose")]
+    public async Task LateAssemblyTransfersOnlyCompleteTileCapturesWithMatchingInputs(string change)
+    {
+        await using var fixture = await Fixture.Create(missing: change == "missing");
+        var session = fixture.Session;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        if (change == "missing")
+        {
+            var branch = Assert.Single(session.BranchesForTesting);
+            var ready = branch.Targets.Select(item => item.Tile).First(tile => tile.X % 2 == 0);
+            Assert.Equal(TileLoadOutcomeKind.Ready, (await branch.Handle!.WaitForOutcomeAsync(ready, timeout.Token)).Kind);
+        }
+
+        var generation = session.Generation;
+        var submission = session.SubmissionRevision;
+        ValueTask disposing = default;
+        var staleReleases = 0;
+        var frameReleases = 0;
+        var observations = 0;
+        session.BeforeFinalAdmissionForTesting = () =>
+        {
+            session.BeforeFinalAdmissionForTesting = null;
+            switch (change)
+            {
+                case "style": fixture.Bind("#0000ff"); break;
+                case "data": fixture.Bind("#ff0000"); break;
+                case "stop": session.Stop(); break;
+                case "dispose": disposing = session.DisposeAsync(); break;
+                default: session.SetViewport(At(192)); break;
+            }
+        };
+        PreparedTileLease<SkiaPreparedTile>.CategorizedReleaseForTesting = (_, category) =>
+        {
+            if (category == PreparedTileLeaseReleaseCategory.StaleCaptureCleanup) Interlocked.Increment(ref staleReleases);
+            if (category == PreparedTileLeaseReleaseCategory.FrameOwnership) Interlocked.Increment(ref frameReleases);
+        };
+        try
+        {
+            Assert.Null(session.TryAcquireRequestedFrameWithLateFallback(generation, submission,
+                _ => observations++, out var late));
+            var captured = session.LastCapturedLeaseCountForTesting;
+            Assert.True(captured > 0);
+            Assert.Equal(0, observations);
+            if (change == "camera")
+            {
+                using (late)
+                {
+                    var frame = Assert.IsType<MultiSourceMapFrame>(late);
+                    Assert.Equal(At(128), frame.Viewport);
+                    Assert.Equal(generation, frame.Generation);
+                    Assert.True(frame.IsComplete);
+                    Assert.Null(frame.LoadFailures);
+                    Assert.Equal(0, staleReleases);
+                }
+                Assert.Equal(captured, frameReleases);
+                using var current = Assert.IsType<MultiSourceMapFrame>(session.TryAcquireFrame());
+                Assert.Equal(At(192), current.Viewport);
+                Assert.True(current.IsComplete);
+            }
+            else
+            {
+                Assert.Null(late);
+                Assert.Equal(captured, staleReleases);
+                Assert.Equal(0, frameReleases);
+            }
+        }
+        finally
+        {
+            session.BeforeFinalAdmissionForTesting = null;
+            PreparedTileLease<SkiaPreparedTile>.CategorizedReleaseForTesting = null;
+            await disposing;
+        }
+    }
+
+    [Trait("Category", "E2E")]
+    [Theory]
     [InlineData("symbol")]
     [InlineData("coverage")]
     public async Task OutsideBoundaryRecreatesRuntimeAndBranch(string boundary)
@@ -206,19 +287,36 @@ public sealed class SameCoverageSessionTests
         public MultiSourceMapSession Session { get; private set; } = null!;
         public MvtTileSourceDescriptor Descriptor { get; } = new("s", new TilePyramidSpec(14, 14, false));
 
-        public static async Task<Fixture> Create(bool symbol = false, Action<Func<bool>>? onRuntimeCreated = null)
+        private bool _missing;
+        private StyleDocumentContext? _context;
+        private StyleRuntimeBinding? _binding;
+        private string? _color;
+        private bool _symbol;
+
+        public void Bind(string color)
         {
-            const string fill = """
-                {"id":"land","type":"fill","source":"s","source-layer":"land","paint":{"fill-color":"#ff0000"}}
-                """;
-            const string label = """
-                ,{"id":"labels","type":"symbol","source":"s","source-layer":"land","layout":{"text-field":""}}
-                """;
-            var json = "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"unused\"]}},\"layers\":["
-                + fill + (symbol ? label : "") + "]}";
-            var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
-            var fixture = new Fixture();
-            fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(1, 1, 4)
+            if (_color != color)
+            {
+                var fill = $$$"""
+                    {"id":"land","type":"fill","source":"s","source-layer":"land","paint":{"fill-color":"{{{color}}}"}}
+                    """;
+                const string label = """
+                    ,{"id":"labels","type":"symbol","source":"s","source-layer":"land","layout":{"text-field":""}}
+                    """;
+                var json = "{\"version\":8,\"sources\":{\"s\":{\"type\":\"vector\",\"tiles\":[\"unused\"]}},\"layers\":["
+                    + fill + (_symbol ? label : "") + "]}";
+                _context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(json), new StyleBaseLocation("base"));
+                _binding = new StyleRuntimeBinding(_context, this);
+                _color = color;
+            }
+            Session.SetContent(_context!.Style, _binding!, [new(new CompositeSourceIdentity(Guid.NewGuid(), "s"), this)]);
+        }
+
+        public static async Task<Fixture> Create(bool symbol = false, Action<Func<bool>>? onRuntimeCreated = null,
+            bool missing = false)
+        {
+            var fixture = new Fixture { _missing = missing, _symbol = symbol };
+            fixture.Session = new MultiSourceMapSession(At(128), coordinatorOptions: new TileLoadCoordinatorOptions(missing ? 2 : 1, 1, 4)
             {
                 Decoder = _ =>
                 {
@@ -230,10 +328,9 @@ public sealed class SameCoverageSessionTests
             try
             {
                 fixture.Session.RuntimeInvalidationCreatedForTesting = onRuntimeCreated;
-                fixture.Session.SetContent(context.Style, new StyleRuntimeBinding(context, fixture),
-                    [new(new CompositeSourceIdentity(Guid.NewGuid(), "s"), fixture)]);
+                fixture.Bind("#ff0000");
                 fixture.Session.Start();
-                await fixture.WaitReady();
+                if (!missing) await fixture.WaitReady();
                 return fixture;
             }
             catch { await fixture.DisposeAsync(); throw; }
@@ -248,10 +345,11 @@ public sealed class SameCoverageSessionTests
                         (await branch.Handle!.WaitForOutcomeAsync(tile, timeout.Token)).Kind);
         }
 
-        public ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
+        public async ValueTask<MvtFetchResult> FetchAsync(TileId tile, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _fetchCount);
-            return new(MvtFetchResult.FromData(tile, [1]));
+            if (_missing && tile.X % 2 != 0) await Task.Delay(Timeout.Infinite, cancellationToken);
+            return MvtFetchResult.FromData(tile, [1]);
         }
         public ValueTask<StyleAssetResult> ResolveAsync(GlyphAssetBindingRequest request, CancellationToken cancellationToken)
             => ValueTask.FromResult<StyleAssetResult>(StyleAssetResult.FromNotFound());

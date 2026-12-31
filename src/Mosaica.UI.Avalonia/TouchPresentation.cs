@@ -256,7 +256,7 @@ public sealed partial class MapControl
     {
         if (ReferenceEquals(_readySingleWork?.Candidate, candidate) && _readySingleWork is { } held)
             FinishSeparatedFrame(held);
-        if (_separatedFrameWork is { } work && ReferenceEquals(work.Candidate, candidate))
+        if (_separatedFrameWork is { IsLateAssembly: false } work && ReferenceEquals(work.Candidate, candidate))
         {
             work.Invalid = true;
             if (work.Task?.IsCompleted == true) FinishSeparatedFrame(work);
@@ -366,6 +366,12 @@ public sealed partial class MapControl
             if (_wheelFrameAcquisition is not null) { RenderTouchRaster(display); return true; }
         }
         if (_readySingleWork is { } held) FinishSeparatedFrame(held);
+        if (_separatedFrameWork is { IsLateAssembly: true } late)
+        {
+            late.Invalid = true;
+            RenderTouchRaster(display);
+            return true;
+        }
         if (_separatedFrameWork is { } work)
         {
             if (work.Task?.IsCompleted != true) { RenderTouchRaster(display); return true; }

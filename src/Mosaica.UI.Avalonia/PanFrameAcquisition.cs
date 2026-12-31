@@ -156,7 +156,10 @@ public sealed partial class MapControl
             if (request is null && ReferenceEquals(adapter, work.Adapter) && adapter.IsInputEnabled)
                 return true;
             // Keep one final result while admission or the raster slot is busy.
-            if (_isPanning && work.IsValid && _panBufferWork is not null) return true;
+            if (work.IsValid && (_isPanning && _panBufferWork is not null
+                || (_isPanning || inertiaPanBuffer) && work.IssuedIdentity is not null
+                    && _separatedFrameWork is { IsLateAssembly: true }))
+                return true;
             _frameAcquisition = null;
             Dispatcher.UIThread.ShutdownStarted -= work.Shutdown;
             var result = work.Take();
@@ -220,7 +223,10 @@ public sealed partial class MapControl
         {
             try
             {
-                if (acquisition.IsValid) acquisition.Store(adapter.TryAcquireRequestedCandidate(acquisition.Request));
+                if (acquisition.IsValid)
+                    acquisition.Store(adapter.TryAcquireRequestedCandidate(acquisition.Request, out _,
+                        panBufferOnly || resumed is not null || DirectAdapterFramesForTesting ? null
+                            : (frame, snapshot) => OfferLateFrame(acquisition, frame, snapshot)));
             }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
             {

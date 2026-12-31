@@ -366,6 +366,29 @@ public sealed partial class PresentationHandlerTests
         });
 
     [Fact]
+    public Task LateSingleWithMissingLabelsCannotReplaceCompleteImageAtSameCamera() =>
+        Stage1AcceptanceTests.RunOnUiThread(() =>
+        {
+            var complete = Packet(1, MapA, OverlayA);
+            var partial = Packet(2, MapB, OverlayA) with { Overlay = complete.Overlay };
+            var handler = new PresentationHandler(_ => { });
+            try
+            {
+                handler.SetLateSingle(new(complete, (1, 1)), complete.Viewport);
+                handler.SetLateSingle(new(partial, (2, 2), IsComplete: false), partial.Viewport);
+                Assert.True(partial.Images.IsClosed);
+                Assert.False(complete.Images.IsClosed);
+                AssertPixels(handler, MapA, OverlayA);
+            }
+            finally
+            {
+                handler.SetLateSingle(null);
+                partial.Images.Close();
+            }
+            return Task.CompletedTask;
+        });
+
+    [Fact]
     public Task LateSingleTargetMovedBeforePaintDrawsAtComputedPosition() =>
         Stage1AcceptanceTests.RunOnUiThread(() =>
         {

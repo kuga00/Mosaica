@@ -814,9 +814,19 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
     internal MultiSourceMapFrame? TryAcquireRequestedFrameWithLoadObservation(long generation, long submission,
         Action<FrameLoadObservation>? observeLoad) => AcquireFrame((generation, submission), observeLoad);
 
+    // Only the regular result consumes the request. The caller owns either frame it receives.
+    internal MultiSourceMapFrame? TryAcquireRequestedFrameWithLateFallback(long generation, long submission,
+        Action<FrameLoadObservation>? observeLoad, out MultiSourceMapFrame? lateFrame) =>
+        AcquireFrame((generation, submission), observeLoad, allowLate: true, out lateFrame);
+
     private MultiSourceMapFrame? AcquireFrame((long Generation, long Submission)? expectedRequest,
-        Action<FrameLoadObservation>? observeLoad)
+        Action<FrameLoadObservation>? observeLoad) =>
+        AcquireFrame(expectedRequest, observeLoad, allowLate: false, out _);
+
+    private MultiSourceMapFrame? AcquireFrame((long Generation, long Submission)? expectedRequest,
+        Action<FrameLoadObservation>? observeLoad, bool allowLate, out MultiSourceMapFrame? lateFrame)
     {
+        lateFrame = null;
         SourceTileBranch[] branches;
         SourceTileBranch.SubmissionSnapshot[] branchSubmissions;
         CompiledStyle style;
@@ -921,7 +931,9 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 runtime.ObserveFrameAssetFailures();
             }
 
+            var tilesComplete = captures.All(static item => item.Capture.IsComplete);
             var complete = false;
+            var assetsUnavailable = false;
             ulong linePromotionDigest = 0;
             LinePhasePresentationToken? linePhaseToken = null;
 
@@ -1015,11 +1027,15 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                                 if (readiness.GlyphFailed) failures.Add(new(MapLoadFailureKind.Glyph));
                                 if (readiness.SpriteFailed || patterns?.SpriteFailed == true) failures.Add(new(MapLoadFailureKind.Sprite));
                             }
-                            complete = captures.All(static item => item.Capture.IsComplete) && readiness.IsResolved
+                            complete = tilesComplete && readiness.IsResolved
                                 && (patterns?.SpritesResolved ?? true);
                             if (!complete && captures.All(static item => !item.Capture.HasDrawable)
                                 && style.EvaluateBackgrounds(viewport.Camera.Zoom).Length == 0)
-                                throw new FrameAssetsUnavailableException();
+                            {
+                                if (!allowLate || !tilesComplete) throw new FrameAssetsUnavailableException();
+                                assetsUnavailable = true;
+                                return null;
+                            }
                             linePromotionDigest = ComputeLinePhasePromotionInputDigest(captures, runtime);
                             lock (_gate)
                             {
@@ -1041,31 +1057,28 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                     linePhaseContext?.ReleaseUnconsumed();
                 }
             }
-            if (complete
-                && linePhaseToken is not null
-                && !rollback.LabelPlan!.LinePhaseAttempt.HasLineDescriptors)
-            {
-                CommitEmptyLinePhase(runtime, hostingFrame, linePromotionDigest);
-            }
             AfterCompositePointPlanForTesting?.Invoke(rollback.LabelPlan);
 
             BeforeFinalAdmissionForTesting?.Invoke();
-            var stale = false;
+            bool stale;
+            bool late;
             lock (_gate)
             {
-                if (_disposed || !_running || generation != _generation || revision != _submissionRevision
-                    || !ReferenceEquals(branches, _branches) || !ReferenceEquals(runtime, _runtime)
-                    || !ReferenceEquals(labelPass, _labelPass)
-                    || !ReferenceEquals(style, _style) || !ReferenceEquals(runtimeBinding, _runtimeBinding)
-                    || !ReferenceEquals(bindingSnapshots, _bindings)
-                    || !ReferenceEquals(geometrySourceBindingIdentity, _geometrySourceBindingIdentity)
-                    || branches.Any(branch => !bindingSnapshots.Contains(branch.Binding))
-                    || sequence <= _lastIssuedSequence)
+                var sameRequest = generation == _generation && revision == _submissionRevision;
+                var sameInputs = !_disposed && _running
+                    && ReferenceEquals(branches, _branches) && ReferenceEquals(runtime, _runtime)
+                    && ReferenceEquals(labelPass, _labelPass)
+                    && ReferenceEquals(style, _style) && ReferenceEquals(runtimeBinding, _runtimeBinding)
+                    && ReferenceEquals(bindingSnapshots, _bindings)
+                    && ReferenceEquals(geometrySourceBindingIdentity, _geometrySourceBindingIdentity)
+                    && branches.All(branch => bindingSnapshots.Contains(branch.Binding));
+                late = sameInputs && !sameRequest && allowLate && tilesComplete;
+                stale = !late && (!sameInputs || !sameRequest || sequence <= _lastIssuedSequence);
+                if (!stale && !late)
                 {
-                    stale = true;
-                }
-                else
-                {
+                    if (assetsUnavailable) throw new FrameAssetsUnavailableException();
+                    if (complete && linePhaseToken is not null && !rollback.LabelPlan!.LinePhaseAttempt.HasLineDescriptors)
+                        CommitEmptyLinePhase(runtime, hostingFrame, linePromotionDigest);
                     _lastIssuedSequence = sequence;
                 }
             }
@@ -1107,6 +1120,12 @@ internal sealed class MultiSourceMapSession : IAsyncDisposable
                 frame.AdoptPresentationLifetime(rollback.PresentationCapability);
                 rollback.TransferPresentation();
             }
+            if (late)
+            {
+                lateFrame = frame;
+                return null;
+            }
+
             if (frameCorrelation is { } acquiredCapture)
                 acquiredCapture.TryWriteFrameAcquired(sequence, hostingFrame);
             if (notificationSettled && failures is not null)

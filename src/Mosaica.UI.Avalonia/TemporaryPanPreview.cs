@@ -115,7 +115,7 @@ public sealed partial class MapControl
     private void DrainTemporaryPreview()
     {
         if (_temporaryWork?.Task?.IsCompleted == true) _temporaryWork = null;
-        if (_waitingTemporary is not { } work || _temporaryWork is not null) return;
+        if (_waitingTemporary is not { } work || _temporaryWork is not null || _separatedFrameWork is { IsLateAssembly: true }) return;
         var metrics = work.Candidate.Frame.Viewport.Metrics;
         if (!TemporaryCurrent(work)
             || !RetainedImageBudget.TryCountPixels(metrics.LogicalSize.Width, metrics.LogicalSize.Height,

@@ -1029,10 +1029,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request)
         => TryAcquireRequestedCandidate(request, out _);
 
-    internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request, out bool rejectedBeforeSession)
-        => AcquireFrameCandidate(request, out rejectedBeforeSession);
+    internal AdapterFrameCandidate? TryAcquireRequestedCandidate(AcquisitionRequest request, out bool rejectedBeforeSession,
+        Action<MultiSourceMapFrame, MapSnapshot>? offerLateFrame = null)
+        => AcquireFrameCandidate(request, out rejectedBeforeSession, offerLateFrame);
 
-    private AdapterFrameCandidate? AcquireFrameCandidate(AcquisitionRequest? expectedRequest, out bool rejectedBeforeSession)
+    private AdapterFrameCandidate? AcquireFrameCandidate(AcquisitionRequest? expectedRequest, out bool rejectedBeforeSession,
+        Action<MultiSourceMapFrame, MapSnapshot>? offerLateFrame = null)
     {
         rejectedBeforeSession = false;
         MapSnapshot capturedSnapshot;
@@ -1055,9 +1057,16 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         Action<FrameLoadObservation>? observe = capturedSnapshot.Content is { } content && OwnedMapContent.Find(content) is not null
             ? observation => ObserveLoadAcquisitionFailure(capturedSnapshot, observation) : null;
         if (expectedRequest is { } request) BeforeRequestedFrameForTesting?.Invoke(request);
-        var frame = expectedRequest is { } expected
-            ? _session.TryAcquireRequestedFrameWithLoadObservation(expected.Generation, expected.Submission, observe)
-            : _session.TryAcquireFrameWithLoadObservation(observe);
+        MultiSourceMapFrame? frame;
+        if (expectedRequest is not { } expected)
+            frame = _session.TryAcquireFrameWithLoadObservation(observe);
+        else if (offerLateFrame is null)
+            frame = _session.TryAcquireRequestedFrameWithLoadObservation(expected.Generation, expected.Submission, observe);
+        else
+        {
+            frame = _session.TryAcquireRequestedFrameWithLateFallback(expected.Generation, expected.Submission, observe, out var lateFrame);
+            if (lateFrame is not null) offerLateFrame(lateFrame, capturedSnapshot);
+        }
         if (frame is null) return null;
         try { AfterFrameAcquiredForTesting?.Invoke(); }
         catch
@@ -2523,7 +2532,7 @@ public sealed partial class MapControl
                 return AdoptAdapterFrame(context, held.Candidate, CreateFrameTraceContext(held.Candidate.Identity), held);
             }
         }
-        if (_separatedFrameWork is { } separated)
+        if (_separatedFrameWork is { IsLateAssembly: false } separated)
         {
             if (!separated.Ready || separated.Task?.IsCompleted != true)
             {

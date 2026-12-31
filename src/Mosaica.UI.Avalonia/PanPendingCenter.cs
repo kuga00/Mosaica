@@ -125,7 +125,7 @@ public sealed partial class MapControl
         && _frameAcquisition is null && _panBufferWork is null
         && _wheelFrameAcquisition is null && _heldFrameAcquisition is null
         && _discardedWheelRequest is null && !_wheelAcquisitionCleanup
-        && _separatedFrameWork is null && _readySingleWork is null && _pairCapacityCandidate is null
+        && _separatedFrameWork is not { IsLateAssembly: false } && _readySingleWork is null && _pairCapacityCandidate is null
         && pending.Adapter.PanBufferGeneration is null;
 
     // Existing worker completion invalidations drive Render and reclaim the

@@ -483,7 +483,20 @@ public sealed partial class MapControl
         && this.IsAttachedToVisualTree() && (!work.Lifetime.IsSeparated || !_isPanning && _panPreviewImage is null)
         && _presentationMode == MapPresentationMode.AdapterLive
         && ReferenceEquals(work.Adapter, _presentationAdapter) && Bounds.Size == work.Bounds
-        && GetRenderScaling() == work.Scale && work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity);
+        && GetRenderScaling() == work.Scale
+        && (work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity)
+            || !work.Lifetime.IsSeparated && CanPresentOlderIncompleteFrame(work.Adapter, work.Candidate));
+
+    private bool CanPresentOlderIncompleteFrame(AvaloniaMapPresentationAdapter adapter, AdapterFrameCandidate candidate) =>
+        !candidate.Identity.IsComplete && ReferenceEquals(adapter, _presentationAdapter)
+        && (_adapterFrameOwner is null || _adapterFrameIdentity is { IsComplete: false }
+            && ReferenceEquals(_adapterAcceptedSnapshot, candidate.Snapshot))
+        && _compositionPacket is not { IsWheelPreview: true } && _wheelRetainedInputPacket is null
+        && _panPreviewImage is null && _panPreviewRetainedBase is null && _compositionHold is null
+        && _compositionHandler is not ({ HasLateSingle: true } or { HasStandIn: true } or { PressHold: not null })
+        && !_isPanning && !TouchOwnsInput && _touchDisplay is null && !_touchFlick.IsGliding && _panInertia is null
+        && Volatile.Read(ref _inertiaRelease) is null
+        && adapter.IsFrameCurrentWithNewerData(candidate);
 
     private bool CanKeepLateSingle(SeparatedFrameWork work) => work.IsLateAssembly
         ? !work.Invalid && CanShowLateAssembly(work.Adapter, work.Snapshot, work.Bounds, work.Scale)

@@ -1025,6 +1025,8 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     internal int MissingSkiaCount { get; private set; }
 
+    internal bool HasLateSingle { get { lock (_lateSingleGate) return _lateSingle is not null; } }
+
     internal bool SetLateSingle(LateSingleFrame? frame, ViewportSnapshot? target = null, bool terminal = false)
     {
         LateSingleFrame? retired;

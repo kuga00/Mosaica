@@ -161,15 +161,17 @@ public sealed partial class MapControl
         }
         if (result is not null && work.IsValid && ReferenceEquals(adapter, work.Adapter)
             && work.Epoch is HeldAcquisitionEpoch epoch && ReferenceEquals(epoch.Session, _compositionSession)
-            && issuedCurrent && request is { } latest && ReferenceEquals(work.Request.Snapshot, latest.Snapshot)
+            && request is { } latest && ReferenceEquals(work.Request.Snapshot, latest.Snapshot)
             && ReferenceEquals(result.Snapshot, latest.Snapshot)
-            && latest.Sequence == result.Identity.InvalidationSequence
-            && adapter.IsFrameCurrent(result.Identity)
+            && (issuedCurrent && latest.Sequence == result.Identity.InvalidationSequence && adapter.IsFrameCurrent(result.Identity)
+                || CanPresentOlderIncompleteFrame(adapter, result))
             // A pan buffer frame is centered on the buffer, not the camera: hand
             // it to the ordinary adoption, as the synchronous path did.
             && (!epoch.Held || MatchesWheelFrameViewport(result.Frame.Viewport, latest.Snapshot) || adapter.IsPanBufferCandidate(result))
             && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale)
         {
+            // The newer request's invalidation may already have rendered while the worker was busy.
+            if (!issuedCurrent) RequestAdapterInvalidateAfterRender();
             candidate = result;
             return true;
         }

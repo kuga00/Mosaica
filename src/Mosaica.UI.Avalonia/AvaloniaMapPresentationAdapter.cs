@@ -1194,6 +1194,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 && _session.InvalidationSequence == identity.InvalidationSequence;
     }
 
+    internal bool IsFrameCurrentWithNewerData(AdapterFrameCandidate candidate)
+    {
+        lock (_gate)
+            return ReferenceEquals(_snapshot, candidate.Snapshot) && IsFrameCurrentLocked(candidate.Identity)
+                && _session.InvalidationSequence > candidate.Identity.InvalidationSequence;
+    }
+
     internal bool IsFrameCurrentForPreview(AdapterFrameIdentity identity, CameraState viewportCamera)
     {
         lock (_gate)
@@ -3158,7 +3165,14 @@ public sealed partial class MapControl
             // the legacy pre-handoff marker must also be released when that
             // send throws after the accepted transaction has been installed.
             if (!transferSucceeded) presentation?.Dispose();
-            if (separated is not null && !keepSeparated) FinishSeparatedFrame(separated);
+            if (separated is not null && !keepSeparated)
+            {
+                FinishSeparatedFrame(separated);
+                if (!separated.Lifetime.IsSeparated && !candidate.Identity.IsComplete
+                    && ReferenceEquals(separated.Adapter, _presentationAdapter)
+                    && separated.Adapter.IsFrameCurrentWithNewerData(candidate))
+                    RequestAdapterInvalidateAfterRender();
+            }
         }
         return true;
     }

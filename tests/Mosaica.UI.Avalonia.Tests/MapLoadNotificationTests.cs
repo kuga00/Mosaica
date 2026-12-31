@@ -773,6 +773,312 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     [Trait("Category", "E2E")]
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public Task IncompleteFrameDuringTileArrival(bool rasterizing, bool resize) =>
+        IncompleteFrameDuringTileArrivalCore(rasterizing, resize, null);
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData("offscreen")]
+    [InlineData("touch")]
+    [InlineData("redraw")]
+    public Task OlderIncompleteFrameDuringInteraction(string boundary) =>
+        IncompleteFrameDuringTileArrivalCore(boundary != "offscreen", false, boundary);
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task SuccessiveOlderIncompleteFramesDrawAtTheSamePosition() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var tiles = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource>();
+            var remaining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var client = new HttpClient(new Handler(async (uri, token) =>
+            {
+                var tile = tiles.GetOrAdd(uri.AbsolutePath, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+                var ready = await Task.WhenAny(tile.Task, remaining.Task).WaitAsync(token);
+                return ReferenceEquals(ready, tile.Task)
+                    ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) }
+                    : new(HttpStatusCode.NoContent);
+            }));
+            var map = new MapControl { Zoom = 3 };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            var frames = new[] { Step(), Step() };
+            static (TaskCompletionSource<AdapterFrameCandidate> Built, TaskCompletionSource Release) Step() =>
+                (new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously));
+            static string PathFor(TileId id) => $"/tiles/{id.Z}/{id.X}/{id.Y}";
+
+            try
+            {
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                var session = adapter.SessionForTesting;
+                adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                map.OrdinaryCandidateBuiltForTesting = candidate =>
+                {
+                    var count = candidate.Identity.ItemCount;
+                    if (candidate.Identity.IsComplete || count < 1 || count > frames.Length) return;
+                    var step = frames[count - 1];
+                    if (step.Built.TrySetResult(candidate))
+                        step.Release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+                };
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
+                await Pump(window, () => session.BranchesForTesting.SingleOrDefault()?.CurrentSubmission is { } submitted
+                    && submitted.Targets.Select(p => PathFor(p.Tile)).Distinct().Count(tiles.ContainsKey) >= 3);
+                var submission = session.BranchesForTesting.Single().CurrentSubmission;
+                var targets = submission.Targets.Select(p => p.Tile).Distinct().Where(tile => tiles.ContainsKey(PathFor(tile)))
+                    .Take(3).ToArray();
+                Assert.True(submission.Targets.Select(p => p.Tile).Distinct().Count() > targets.Length);
+                tiles[PathFor(targets[0])].SetResult();
+                await submission.Handle!.WaitForOutcomeAsync(targets[0]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                long previousSequence = -1;
+                for (var i = 0; i < frames.Length; i++)
+                {
+                    var step = frames[i];
+                    adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                    map.InvalidateVisual();
+                    await Pump(window, () => step.Built.Task.IsCompleted);
+                    var candidate = await step.Built.Task;
+                    // Keep the next acquisition from overtaking this draw in the capture loop.
+                    adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                    var drawn = map.CompositionDrawnRevisionForTesting;
+                    var sequence = candidate.Identity.InvalidationSequence;
+                    var beforeArrival = session.InvalidationSequence;
+                    tiles[PathFor(targets[i + 1])].SetResult();
+                    await submission.Handle.WaitForOutcomeAsync(targets[i + 1]).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                    await Pump(window, () => session.InvalidationSequence > beforeArrival);
+                    Assert.True(sequence > previousSequence && sequence < session.InvalidationSequence);
+                    step.Release.SetResult();
+                    await Pump(window, () => ReferenceEquals(candidate.Frame, map.AdapterFrameLifetimeForTesting?.Frame)
+                        && map.CompositionDrawnRevisionForTesting > drawn);
+                    Assert.Same(candidate.Snapshot, map.AdapterAcceptedSnapshotForTesting);
+                    Assert.Same((await frames[0].Built.Task).Snapshot, candidate.Snapshot);
+                    previousSequence = sequence;
+                }
+                Assert.Equal(new[] { MapLoadState.Loading }, notifications);
+                adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                remaining.SetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded }, notifications);
+            }
+            finally
+            {
+                foreach (var step in frames) step.Release.TrySetResult();
+                remaining.TrySetResult();
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    private static Task IncompleteFrameDuringTileArrivalCore(bool rasterizing, bool resize, string? boundary) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var tilesByPath = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>>();
+            var nextTile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var remainingTiles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int requests = 0;
+            using var client = new HttpClient(new Handler(async (uri, token) =>
+            {
+                if (boundary is not null)
+                {
+                    Interlocked.Increment(ref requests);
+                    var tile = tilesByPath.GetOrAdd(uri.AbsolutePath, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
+                    var ready = await Task.WhenAny(tile.Task, remainingTiles.Task).WaitAsync(token);
+                    return ReferenceEquals(ready, tile.Task) && await tile.Task
+                        ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) }
+                        : new(HttpStatusCode.NoContent);
+                }
+                switch (Interlocked.Increment(ref requests))
+                {
+                    case 1:
+                        return new(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) };
+                    case 2:
+                        await nextTile.Task.WaitAsync(token);
+                        break;
+                    default:
+                        await remainingTiles.Task.WaitAsync(token);
+                        break;
+                }
+                return new(HttpStatusCode.NoContent);
+            }));
+            var map = new MapControl { Zoom = 3 };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            MultiSourceMapFrame? delayed = null;
+            var invalidationsAtTransfer = -1;
+            if (boundary == "redraw")
+            {
+                map.SeparatedDispatcher = new PublishOnlyDispatcher();
+                map.TransferPresentationInjectionForTesting = _ => invalidationsAtTransfer = map.InvalidateRequestCount;
+            }
+
+            void Pause()
+            {
+                if (entered.TrySetResult())
+                    release.Task.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+            }
+
+            try
+            {
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                var session = adapter.SessionForTesting;
+                if (boundary is not null) adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+                if (rasterizing)
+                {
+                    map.BeforeSingleGenerationForTesting = lifetime =>
+                    {
+                        if (entered.Task.IsCompleted || lifetime.Frame.IsComplete || lifetime.Frame.Items.Count == 0) return;
+                        delayed = lifetime.Frame;
+                        Pause();
+                    };
+                }
+                else
+                {
+                    session.BeforeFinalAdmissionForTesting = () =>
+                    {
+                        if (session.LastCapturedLeaseCountForTesting > 0) Pause();
+                    };
+                    map.OrdinaryCandidateBuiltForTesting = candidate =>
+                    {
+                        if (entered.Task.IsCompleted) delayed ??= candidate.Frame;
+                    };
+                }
+
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
+                TaskCompletionSource<bool>? secondTile = null;
+                if (boundary is not null)
+                {
+                    static string PathFor(TileId id) => $"/tiles/{id.Z}/{id.X}/{id.Y}";
+                    await Pump(window, () => session.BranchesForTesting.SingleOrDefault()?.CurrentSubmission is { } submitted
+                        && submitted.Targets.Select(p => PathFor(p.Tile)).Distinct().Count(tilesByPath.ContainsKey) >= 2);
+                    var submission = session.BranchesForTesting.Single().CurrentSubmission;
+                    var requested = submission.Targets.Select(p => p.Tile).Distinct()
+                        .Where(tile => tilesByPath.ContainsKey(PathFor(tile))).Take(2).ToArray();
+                    tilesByPath[PathFor(requested[0])].SetResult(true);
+                    secondTile = tilesByPath[PathFor(requested[1])];
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await submission.Handle!.WaitForOutcomeAsync(requested[0], timeout.Token);
+                    adapter.AllowFrameCandidateAcquisitionForTesting = null;
+                }
+                await Pump(window, () => entered.Task.IsCompleted && Volatile.Read(ref requests) >= 2);
+                var before = adapter.GetAcquisitionRequest()!.Value;
+                var worker = Assert.IsAssignableFrom<Task>(rasterizing
+                    ? map.SeparatedFrameTaskForTesting : map.HeldTaskForTesting);
+                if (secondTile is not null) secondTile.SetResult(false);
+                else nextTile.SetResult();
+                await Pump(window, () => session.InvalidationSequence > before.Sequence);
+                if (boundary == "offscreen")
+                {
+                    var metrics = new ViewportMetrics(new SizeD(map.Bounds.Width, map.Bounds.Height), 1);
+                    var viewport = new ViewportSnapshot(new CameraState(WebMercator.Project(new LngLat(-90, 0)),
+                        map.Zoom, 0, Insets.Zero), metrics);
+                    using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+                    using var image = surface.Snapshot();
+                    map.SeedPanPreviewForTesting(image, viewport, map.Center);
+                    Assert.True(map.PanPreviewActiveForTesting);
+                    Assert.False(map.PanPreviewIntersectsForTesting);
+                }
+                if (boundary == "touch")
+                {
+                    var finger = new Pointer(1, PointerType.Touch, true);
+                    map.RaiseEvent(new PointerPressedEventArgs(map, finger, window, new Point(200, 150), 1,
+                        new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed),
+                        KeyModifiers.None, 1));
+                    Assert.Same(map, finger.Captured);
+                }
+                if (resize)
+                {
+                    map.Width = 320;
+                    await Pump(window, () => map.Bounds.Width == 320);
+                }
+                release.SetResult();
+                await worker.WaitAsync(TimeSpan.FromSeconds(5));
+
+                if (boundary == "redraw")
+                {
+                    using var target = new global::Avalonia.Media.Imaging.RenderTargetBitmap(new PixelSize(400, 300));
+                    if (invalidationsAtTransfer < 0)
+                        using (var context = target.CreateDrawingContext()) map.Render(context);
+                    Assert.Same(delayed, map.AdapterFrameLifetimeForTesting?.Frame);
+                    Assert.True(invalidationsAtTransfer >= 0);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    while (map.InvalidateRequestCount == invalidationsAtTransfer) await Task.Delay(10, timeout.Token);
+                    return;
+                }
+                if (boundary is "touch" or "offscreen")
+                {
+                    using (window.CaptureRenderedFrame()) { }
+                    Assert.NotSame(Assert.IsType<MultiSourceMapFrame>(delayed), map.AdapterFrameLifetimeForTesting?.Frame);
+                    return;
+                }
+                if (resize)
+                {
+                    // The session may drop the build before it even yields a candidate.
+                    using (window.CaptureRenderedFrame()) { }
+                    Assert.False(delayed is not null && ReferenceEquals(delayed, map.AdapterFrameLifetimeForTesting?.Frame));
+                }
+                else
+                {
+                    var frame = Assert.IsType<MultiSourceMapFrame>(delayed);
+                    Assert.False(frame.IsComplete);
+                    Assert.True(frame.InvalidationSequence < session.InvalidationSequence);
+                    var newerRequest = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    adapter.BeforeRequestedFrameForTesting = request => newerRequest.TrySetResult(request.Sequence);
+                    await Pump(window, () => ReferenceEquals(frame, map.AdapterFrameLifetimeForTesting?.Frame)
+                        && map.CompositionDrawnRevisionForTesting > 0);
+                    Assert.Equal(new[] { MapLoadState.Loading }, notifications);
+
+                    var accepted = map.AdapterFrameIdentityForTesting!.Value;
+                    Assert.False(map.CanAdmitAdapterFrameForTesting(accepted with
+                    {
+                        InvalidationSequence = accepted.InvalidationSequence - 1,
+                        ItemCount = accepted.ItemCount + 1,
+                    }, map.AdapterAcceptedSnapshotForTesting!));
+                    await Pump(window, () => newerRequest.Task.IsCompleted);
+                    Assert.True(await newerRequest.Task > frame.InvalidationSequence);
+                }
+
+                remainingTiles.SetResult();
+                await Pump(window, () => map.LoadState == MapLoadState.Loaded);
+                Assert.Equal(new[] { MapLoadState.Loading, MapLoadState.Loaded }, notifications);
+                var complete = map.AdapterFrameIdentityForTesting!.Value;
+                Assert.True(complete.IsComplete);
+                Assert.True(complete.InvalidationSequence > before.Sequence);
+                Assert.False(map.CanAdmitAdapterFrameForTesting(complete with
+                {
+                    InvalidationSequence = complete.InvalidationSequence + 1,
+                    IsComplete = false,
+                    ItemCount = complete.ItemCount + 1,
+                }, map.AdapterAcceptedSnapshotForTesting!));
+            }
+            finally
+            {
+                release.TrySetResult();
+                nextTile.TrySetResult();
+                remainingTiles.TrySetResult();
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    // Publication uses InvokeAsync. Suppress the worker's redundant completion
+    // post so only the redraw requested when consuming the result can wake us.
+    private sealed class PublishOnlyDispatcher : ISeparatedFrameDispatcher
+    {
+        public bool HasShutdownStarted => false;
+        public event EventHandler ShutdownStarted { add { } remove { } }
+        public async Task InvokeAsync(Action action) => await Dispatcher.UIThread.InvokeAsync(action);
+        public void Post(Action action) { }
+    }
+
+    [Trait("Category", "E2E")]
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public Task LoadedRequiresTheNewCandidateToDraw(bool direct) =>

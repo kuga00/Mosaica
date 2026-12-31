@@ -445,11 +445,14 @@ public sealed partial class D1PresentationAdapterTests
                 if (overlay) model.AddOverlay(new MapMarker("marker", default, new(0, 255, 0, 128), 26));
                 if (overlay && zoom == 3)
                     model.AddOverlay(new MapMarker("marker-in-partial-area", new(-40, 0), new(0, 255, 0, 128), 26));
-                await model.StartAsync();
+                await StartWithSettledInitialTiles(control, adapter, model);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.CompositionDrawnRevisionForTesting > 0;
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true }
+                        && control.AdapterFrameLifetimeForTesting is { IsSeparated: false }
+                        && control.CompositionPacketForTesting is { } packet
+                        && control.CompositionDrawnRevisionForTesting == packet.Stamp.Revision;
                 });
                 fixture = new(control, window, adapter, model, clock);
                 await test(fixture);

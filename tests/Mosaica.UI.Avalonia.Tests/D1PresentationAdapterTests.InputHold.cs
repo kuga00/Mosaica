@@ -83,6 +83,52 @@ public sealed partial class D1PresentationAdapterTests
 
     [Trait("Category", "E2E")]
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task WheelHoldRejectsAnOlderIncompleteCandidateWhileItsPictureDraws(bool standIn) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = new HoldFixture();
+            await f.Start();
+            var frame = f.Control.AdapterFrameLifetimeForTesting!.Frame;
+            f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+            f.Capture!.Submit();
+            Assert.True(f.DrawWhole());
+            if (standIn)
+                await f.Input(new MapCamera(new LngLat(1, 0), f.Initial.Camera.Zoom));
+            Assert.True(f.Adapter.RequestRelativeZoom(-1, new ScreenPoint(48, 48)));
+            f.Capture!.DeliverMessages();
+            var handler = f.Control.CompositionHandlerForTesting!;
+            if (standIn)
+            {
+                Assert.False(Assert.IsType<PresentationHoldTarget>(handler.HoldTarget).FollowsDrag);
+                Assert.NotNull(handler.StandInForTesting);
+            }
+            else Assert.Null(handler.HoldTarget);
+            Assert.True(f.DrawWhole());
+            Assert.False(f.Control.PanPreviewActiveForTesting);
+
+            // Isolate the wheel retention from the accepted frame that supplied its pixels.
+            var ownerField = ControlField("_adapterFrameOwner");
+            var owner = ownerField.GetValue(f.Control);
+            ownerField.SetValue(f.Control, null);
+            try { Assert.False(CanPresentOlderIncomplete(f.Control, f.Adapter, frame)); }
+            finally { ownerField.SetValue(f.Control, owner); }
+        });
+
+    private static bool CanPresentOlderIncomplete(MapControl control, AvaloniaMapPresentationAdapter adapter,
+        MultiSourceMapFrame frame)
+    {
+        var request = adapter.GetAcquisitionRequest()!.Value;
+        var identity = adapter.CreateFrameIdentityForTesting(false, 1, 0, request.Sequence - 1);
+        var candidate = new AdapterFrameCandidate(frame, identity, request.Snapshot.Attribution, request.Snapshot);
+        var canPresent = typeof(MapControl).GetMethod("CanPresentOlderIncompleteFrame",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        return Assert.IsType<bool>(canPresent.Invoke(control, [adapter, candidate]));
+    }
+
+    [Trait("Category", "E2E")]
+    [Theory]
     [InlineData("pan")]
     [InlineData("zoom")]
     [InlineData("outside")]

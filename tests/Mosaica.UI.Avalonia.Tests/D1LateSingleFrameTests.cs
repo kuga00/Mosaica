@@ -318,6 +318,7 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData("covered")]
     [InlineData("content")]
     [InlineData("resize")]
+    [InlineData("incomplete")]
     public Task LateSingleFrameUsesCurrentPositionAndRetires(string outcome) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -413,7 +414,17 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Empty(posts);
                 Assert.NotEqual(MapLoadState.Loaded, control.LoadState);
 
-                if (outcome == "reclaim")
+                if (outcome == "incomplete")
+                {
+                    Assert.Null(control.AdapterFrameLifetimeForTesting);
+                    Assert.Null(control.CompositionPacketForTesting);
+                    Assert.True(handler.HasLateSingle);
+                    var frame = old.Frame;
+                    Assert.False(CanPresentOlderIncomplete(control, adapter, frame));
+                    Assert.True(handler.SetLateSingle(null));
+                    Assert.True(CanPresentOlderIncomplete(control, adapter, frame));
+                }
+                else if (outcome == "reclaim")
                 {
                     var budget = (RetainedImageBudget)typeof(MapControl)
                         .GetField("_separatedImageBudget", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(control)!;

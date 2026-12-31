@@ -7807,12 +7807,12 @@ public sealed partial class D1PresentationAdapterTests
                     new MapCamera(new LngLat(0, 0), 1),
                     new MapViewport(64, 64, 1));
                 model.SetContent(first.Content);
-                await model.StartAsync();
+                await StartWithSettledInitialTiles(control, adapter, model);
 
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.AdapterFrameLifetimeForTesting is not null
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true }
                         && control.HasCompositionPresentationForTesting
                         && control.CompositionDrawnRevisionForTesting == control.CompositionPacketForTesting?.Stamp.Revision;
                 });
@@ -7835,7 +7835,8 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == replacementRevision;
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                        && identity.SnapshotRevision == replacementRevision;
                 });
 
                 Assert.Equal(1, oldOwner.DisposeCountForTesting);
@@ -8481,11 +8482,11 @@ public sealed partial class D1PresentationAdapterTests
                     new MapCamera(new LngLat(0, 0), 1),
                     new MapViewport(64, 64, 1));
                 model.SetContent(first.Content);
-                await model.StartAsync();
+                await StartWithSettledInitialTiles(control, adapter, model);
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.AdapterDrawOperationForTesting is FrameDrawOperation;
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true };
                 });
 
                 var oldOwner = Assert.IsType<FrameDrawOperation>(control.AdapterDrawOperationForTesting);
@@ -8635,11 +8636,11 @@ public sealed partial class D1PresentationAdapterTests
                     new MapCamera(new LngLat(0, 0), 1),
                     new MapViewport(64, 64, 1));
                 secondModel.SetContent(second.Content);
-                await secondModel.StartAsync();
+                await StartWithSettledInitialTiles(secondControl, secondAdapter, secondModel);
                 await Eventually(() =>
                 {
                     using var frame = secondWindow.CaptureRenderedFrame();
-                    return secondControl.AdapterFrameIdentityForTesting is not null;
+                    return secondControl.AdapterFrameIdentityForTesting is { IsComplete: true };
                 });
                 var secondLifetime = Assert.IsType<AcceptedFrameLifetime>(secondControl.AdapterFrameLifetimeForTesting);
                 using (var secondFrame = secondWindow.CaptureRenderedFrame())
@@ -8661,7 +8662,8 @@ public sealed partial class D1PresentationAdapterTests
                 await Eventually(() =>
                 {
                     using var frame = window.CaptureRenderedFrame();
-                    return control.AdapterFrameIdentityForTesting?.SnapshotRevision == recoveredRevision;
+                    return control.AdapterFrameIdentityForTesting is { IsComplete: true } identity
+                        && identity.SnapshotRevision == recoveredRevision;
                 });
 
                 Assert.Equal(1, oldOwner.DisposeCountForTesting);

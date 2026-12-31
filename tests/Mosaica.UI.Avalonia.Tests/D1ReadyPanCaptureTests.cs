@@ -132,7 +132,7 @@ public sealed partial class D1PresentationAdapterTests
             try
             {
                 model.SetContent(CreatePixelContent("ready-pan-retry", "#ff0000", "credit", PixelLineTileAtY(0)).Content);
-                await model.StartAsync();
+                await StartWithSettledInitialTiles(control, adapter, model);
                 await Eventually(() =>
                 {
                     using var capture = window.CaptureRenderedFrame();
@@ -306,6 +306,22 @@ public sealed partial class D1PresentationAdapterTests
                 saved?.Dispose();
             }
         });
+
+    private static async Task StartWithSettledInitialTiles(MapControl control, AvaloniaMapPresentationAdapter adapter, MapModel model)
+    {
+        // A retained partial image can turn the first completed image into a separated pair.
+        adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+        try
+        {
+            await model.StartAsync();
+            var session = adapter.SessionForTesting;
+            await Eventually(() => session.BranchesForTesting is [{ CurrentSubmission.Handle: not null }]
+                && session.BranchMonitoringCompletionForTesting.IsCompleted
+                && !session.IsInvalidationDispatcherRunningForTesting);
+        }
+        finally { adapter.AllowFrameCandidateAcquisitionForTesting = null; }
+        control.InvalidateVisual();
+    }
 
     private static FieldInfo ReadyPanField(object instance, string name) => instance.GetType()
         .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;

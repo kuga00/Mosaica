@@ -290,23 +290,35 @@ public sealed partial class D1PresentationAdapterTests
     private static async Task ZoomWithFramePending(InertiaFixture f, bool retainedPreview, double wheelDelta = 8)
     {
         f.Adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeSingle = f.Control.BeforeSingleGenerationForTesting;
         if (retainedPreview)
+            f.Control.BeforeSingleGenerationForTesting = _ => release.Task.GetAwaiter().GetResult();
+        try
         {
-            f.MoveTwice(8);
+            if (retainedPreview)
+            {
+                f.MoveTwice(8);
+                Assert.True(f.Render());
+                f.Clock.Advance(100);
+                f.Window.MouseUp(new Point(176, 160), MouseButton.Left);
+                await Eventually(() => f.Render() && f.Control.Center == f.Model.Snapshot.Camera.Center);
+            }
+            var beforeZoom = f.Control.Zoom;
+            Assert.True(f.Control.ApplyWheelForTesting(wheelDelta, new Point(160, 160)));
+            await Eventually(() => f.Control.Zoom != beforeZoom && ReferenceEquals(f.Model.Snapshot, f.Adapter.SnapshotForTesting));
             Assert.True(f.Render());
-            f.Clock.Advance(100);
-            f.Window.MouseUp(new Point(176, 160), MouseButton.Left);
-            await Eventually(() => f.Render() && f.Control.Center == f.Model.Snapshot.Camera.Center);
+            Assert.NotNull(f.Control.CompositionPacketForTesting);
+            Assert.NotEqual(f.Control.Zoom, f.Control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
+            if (retainedPreview)
+                Assert.NotEqual(f.Control.Zoom, Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting).Viewport.Camera.Zoom);
+            else
+                Assert.Null(f.Control.PanPreviewImageForTesting);
         }
-        var beforeZoom = f.Control.Zoom;
-        Assert.True(f.Control.ApplyWheelForTesting(wheelDelta, new Point(160, 160)));
-        await Eventually(() => f.Control.Zoom != beforeZoom && ReferenceEquals(f.Model.Snapshot, f.Adapter.SnapshotForTesting));
-        Assert.True(f.Render());
-        Assert.NotNull(f.Control.CompositionPacketForTesting);
-        Assert.NotEqual(f.Control.Zoom, f.Control.AdapterAcceptedSnapshotForTesting!.Camera.Zoom);
-        if (retainedPreview)
-            Assert.NotEqual(f.Control.Zoom, Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting).Viewport.Camera.Zoom);
-        else
-            Assert.Null(f.Control.PanPreviewImageForTesting);
+        finally
+        {
+            f.Control.BeforeSingleGenerationForTesting = beforeSingle;
+            release.TrySetResult();
+        }
     }
 }

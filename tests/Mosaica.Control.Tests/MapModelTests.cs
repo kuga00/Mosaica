@@ -15,6 +15,46 @@ public sealed class MapModelTests
     }
 
     [Theory]
+    [InlineData("CameraAndRevision", true)]
+    [InlineData("Viewport", false)]
+    [InlineData("DeviceScale", false)]
+    [InlineData("ContentInstance", false)]
+    [InlineData("OverlayInstance", false)]
+    [InlineData("SourceOrder", false)]
+    [InlineData("SourceCount", false)]
+    public async Task PreviewInputsMatchByViewportIdentityAndSourceOrder(string difference, bool expected)
+    {
+        var content = CreateContent(AttributionPolicy.AllowUnknown).Content;
+        var viewport = new MapViewport(320, 240, 1);
+        var camera = new MapCamera(default, 4);
+        await using var model = new MapModel(new Adapter(), camera, viewport);
+        IReadOnlyList<MapOverlay> overlays = new List<MapOverlay>().AsReadOnly();
+        var baseline = MapSnapshot.Create(1, true, camera, viewport, content, ["a", "b"],
+            model.Snapshot.Attribution, overlays);
+        var current = MapSnapshot.Create(2, true,
+            difference == "CameraAndRevision" ? new MapCamera(new(1, 2), 5) : camera,
+            difference switch
+            {
+                "Viewport" => new MapViewport(321, 240, 1),
+                "DeviceScale" => new MapViewport(320, 240, 2),
+                _ => viewport,
+            },
+            difference == "ContentInstance"
+                ? new MapContent(content.Sources, content.Style, content.RuntimeBinding, content.Assets, content.AttributionPolicy)
+                : content,
+            difference switch
+            {
+                "SourceOrder" => ["b", "a"],
+                "SourceCount" => ["a"],
+                _ => ["a", "b"],
+            },
+            model.Snapshot.Attribution,
+            difference == "OverlayInstance" ? new List<MapOverlay>().AsReadOnly() : overlays);
+
+        Assert.Equal(expected, baseline.SamePreviewInputs(current));
+    }
+
+    [Theory]
     [InlineData(10, 0, 10)]
     [InlineData(10, 1, 11)]
     [InlineData(30, 1, 30)]

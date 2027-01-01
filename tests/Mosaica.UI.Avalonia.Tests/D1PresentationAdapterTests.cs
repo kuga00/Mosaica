@@ -100,7 +100,7 @@ public sealed partial class D1PresentationAdapterTests
                 }
                 Assert.Null(typeof(MapControl).GetField("_panReleaseSnapshot", fields)!.GetValue(control));
                 Assert.True((bool)typeof(MapControl).GetMethod("PanPreviewMatches", fields)!.Invoke(control, [viewport])!);
-                Assert.True(PanPreviewImage.CanCompositeProgress(control.PanPreviewImageForTesting!.Viewport, viewport));
+                Assert.True(PanPreviewPolicy.CanCompositeProgress(control.PanPreviewImageForTesting!.Viewport, viewport));
                 control.BeforeProgressCaptureForTesting = lifetime =>
                 {
                     captureEntered.TrySetResult(lifetime);
@@ -3296,7 +3296,7 @@ public sealed partial class D1PresentationAdapterTests
                         AssertTwoPlanePattern(retainedPixels, 160.5, 158.5, dpi, Math.Pow(2, zoomDelta));
                         AssertBlueCoverage(retainedPixels, metrics, 321, 317, Math.Pow(2, zoomDelta), wholeImage: true);
                     }
-                    Assert.False(PanPreviewImage.CanCompositeProgress(frame.Viewport, normalized.Viewport));
+                    Assert.False(PanPreviewPolicy.CanCompositeProgress(frame.Viewport, normalized.Viewport));
                     AcceptedFrameLifetime? progressLifetime = null;
                     await Eventually(() =>
                     {
@@ -3306,7 +3306,7 @@ public sealed partial class D1PresentationAdapterTests
                         progressLifetime = next; return true;
                     });
                     using var progressOwner = progressLifetime!.AcquireOwnerReference();
-                    Assert.True(PanPreviewImage.CanCompositeProgress(progressLifetime.Frame.Viewport, normalized.Viewport));
+                    Assert.True(PanPreviewPolicy.CanCompositeProgress(progressLifetime.Frame.Viewport, normalized.Viewport));
                     // A transparent candidate isolates whether compositing loses
                     // the previous raster's mapping, without inventing a viewport.
                     using var blankSurface = SKSurface.Create(new SKImageInfo(normalized.Image.Width, normalized.Image.Height))!;

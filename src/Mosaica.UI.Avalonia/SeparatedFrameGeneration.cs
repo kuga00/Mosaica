@@ -475,9 +475,9 @@ public sealed partial class MapControl
         !_disposed && !_pairDispatcherTerminal && !SeparatedDispatcher.HasShutdownStarted && this.IsAttachedToVisualTree()
         && _presentationMode == MapPresentationMode.AdapterLive && ReferenceEquals(adapter, _presentationAdapter)
         && adapter.IsInputEnabled && Bounds.Size == bounds && GetRenderScaling() == scale
-        && adapter.SnapshotForPanRelease is { IsRunning: true } current && SamePreviewInputs(basis, current)
+        && adapter.SnapshotForPanRelease is { IsRunning: true } current && basis.SamePreviewInputs(current)
         && !(_adapterFrameIdentity?.IsComplete == true && _adapterAcceptedSnapshot is { } accepted
-            && accepted.Camera == basis.Camera && SamePreviewInputs(accepted, basis));
+            && accepted.Camera == basis.Camera && accepted.SamePreviewInputs(basis));
 
     private bool IsSeparatedWorkCurrent(SeparatedFrameWork work) => !work.IsLateAssembly && !_pairDispatcherTerminal && !work.Invalid && !_disposed
         && this.IsAttachedToVisualTree() && (!work.Lifetime.IsSeparated || !_isPanning && _panPreviewImage is null)
@@ -506,14 +506,14 @@ public sealed partial class MapControl
         && ReferenceEquals(work.Adapter, _presentationAdapter) && work.Adapter.IsInputEnabled
         && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale
         && work.Adapter.SnapshotForPanRelease is { IsRunning: true } snapshot
-        && SamePreviewInputs(work.Snapshot, snapshot)
+        && work.Snapshot.SamePreviewInputs(snapshot)
         && !(_adapterFrameIdentity?.IsComplete == true && _adapterAcceptedSnapshot is { } accepted
-            && accepted.Camera == work.Snapshot.Camera && SamePreviewInputs(accepted, work.Snapshot));
+            && accepted.Camera == work.Snapshot.Camera && accepted.SamePreviewInputs(work.Snapshot));
 
     private void RetireIncompatibleLateSingles(MapSnapshot? snapshot, ViewportMetrics surface)
     {
         bool Compatible(SeparatedFrameWork work) =>
-            snapshot is { IsRunning: true } && SamePreviewInputs(work.Snapshot, snapshot)
+            snapshot is { IsRunning: true } && work.Snapshot.SamePreviewInputs(snapshot)
             && surface == new ViewportMetrics(new SizeD(work.Bounds.Width, work.Bounds.Height), work.Scale);
         if (_separatedFrameWork is { Lifetime.IsSeparated: false } running
             && (running.IsLateAssembly || running.Candidate.Identity.IsComplete) && !Compatible(running))

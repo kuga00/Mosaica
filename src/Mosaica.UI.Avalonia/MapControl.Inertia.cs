@@ -78,7 +78,7 @@ public sealed partial class MapControl
             ? Drawn.Packet.MoveInertiaImage(WebMercator.Project(Camera.Center))
             : Drawn.Packet;
         internal bool Matches(MapSnapshot? snapshot) =>
-            snapshot is { IsRunning: true } && SamePreviewInputs(Before, snapshot)
+            snapshot is { IsRunning: true } && Before.SamePreviewInputs(snapshot)
             && (ReferenceEquals(Before, snapshot)
                 || snapshot.InputOriginSequence == Sequence && snapshot.Camera == Camera);
     }
@@ -142,7 +142,7 @@ public sealed partial class MapControl
     private void CheckPressPresentationCompatibility(MapSnapshot? snapshot)
     {
         if (_compositionHandler?.PressHold is { Basis: var basis } && (snapshot is not { IsRunning: true }
-            || snapshot.Camera.Zoom != basis.Camera.Zoom || !SamePreviewInputs(basis, snapshot)))
+            || snapshot.Camera.Zoom != basis.Camera.Zoom || !basis.SamePreviewInputs(snapshot)))
             ClearPressPresentationHold();
     }
 
@@ -229,7 +229,7 @@ public sealed partial class MapControl
             || preview.Viewport.Metrics.LogicalSize.Height < Bounds.Height
             || !PanPreviewIntersects(preview, visualCenter)
             || (_panPreviewCandidateIdentity is { } identity && !CanRenderCandidatePreview(identity, preview.Viewport.Camera))
-            || adapter.SnapshotForTesting is not { IsRunning: true } snapshot || !SamePreviewInputs(accepted, snapshot)
+            || adapter.SnapshotForTesting is not { IsRunning: true } snapshot || !accepted.SamePreviewInputs(snapshot)
             || adapter.ReadConditionalCameraStart() is not { } initial || initial.Viewport != snapshot.Viewport)
             return false;
 
@@ -278,13 +278,8 @@ public sealed partial class MapControl
         ReferenceEquals(_panInertia, run) && ReferenceEquals(_panInteractionEpoch, run.Epoch)
         && ReferenceEquals(_presentationAdapter, run.Adapter);
 
-    internal static bool SamePreviewInputs(MapSnapshot baseline, MapSnapshot current) =>
-        baseline.Viewport == current.Viewport && ReferenceEquals(baseline.Content, current.Content)
-        && ReferenceEquals(baseline.Overlays, current.Overlays)
-        && baseline.VisibleSourceIds.SequenceEqual(current.VisibleSourceIds);
-
     private bool CanShowInertiaPreview(PanInertiaRun run) =>
-        run.Adapter.SnapshotForTesting is { IsRunning: true } snapshot && SamePreviewInputs(run.Snapshot, snapshot)
+        run.Adapter.SnapshotForTesting is { IsRunning: true } snapshot && run.Snapshot.SamePreviewInputs(snapshot)
         && snapshot.Viewport == new MapViewport(Bounds.Width, Bounds.Height, GetRenderScaling());
 
     private bool CanUseInertiaPanBuffer(PanInertiaRun run) =>

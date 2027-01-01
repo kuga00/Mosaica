@@ -364,8 +364,8 @@ internal sealed class PanPreviewImage : IDisposable
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The frame was retired before pan progress capture.");
         var candidateViewport = reference.Frame.Viewport;
-        if (!CanCompositeProgress(previous.Viewport, outputViewport)
-            || !CanCompositeProgress(candidateViewport, outputViewport))
+        if (!PanPreviewPolicy.CanCompositeProgress(previous.Viewport, outputViewport)
+            || !PanPreviewPolicy.CanCompositeProgress(candidateViewport, outputViewport))
             throw new ArgumentException("Pan progress requires compatible viewport scale and metrics.", nameof(previous));
         var size = outputViewport.Metrics.PhysicalSize;
         if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height)
@@ -403,12 +403,6 @@ internal sealed class PanPreviewImage : IDisposable
         }
         finally { try { image?.Dispose(); } finally { reservation?.Dispose(); } }
     }
-
-    internal static bool CanCompositeProgress(ViewportSnapshot previous, ViewportSnapshot candidate) =>
-        previous.Metrics == candidate.Metrics
-        && previous.Camera.Zoom == candidate.Camera.Zoom
-        && previous.Camera.BearingDegrees == candidate.Camera.BearingDegrees
-        && previous.Camera.PaddingLogical == candidate.Camera.PaddingLogical;
 
     internal static void CompositeProgress(
         SKCanvas canvas, SKImage previous, SKImage candidate, SKRect previousRect, SKRect candidateRect)

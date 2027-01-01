@@ -92,7 +92,7 @@ public sealed partial class MapControl
         if (packet.VisualOnly || packet.WheelOverlay is not null || packet.HoldProvisionalStaysInGeneration
             || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
-            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot)
+            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SamePreviewInputs(snapshot)
             || packet.Images.TryAcquire() is not { } lease) return null;
         if (!CanBorrowMapPixels(packet, lease.Value))
         {
@@ -114,7 +114,7 @@ public sealed partial class MapControl
             || snapshot.Viewport != TouchViewport()
             || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
-            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !SamePreviewInputs(basis, snapshot))
+            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SamePreviewInputs(snapshot))
             return null;
         var target = MapInputInteraction.SnapshotViewport(snapshot);
         if (lease.Value.IsBackgroundOnly || !TryGetTouchTransform(packet, lease.Value, target, out var source, out var area)
@@ -198,7 +198,7 @@ public sealed partial class MapControl
         display.Snapshot = snapshot;
         display.Sending = null;
         if (display.Raster is { } raster && (raster.InputSnapshot ?? raster.Overlay) is { } origin
-            && !SamePreviewInputs(origin, snapshot))
+            && !origin.SamePreviewInputs(snapshot))
             ReleaseTouchRaster(display);
         RequestAdapterInvalidateAfterRender();
     }

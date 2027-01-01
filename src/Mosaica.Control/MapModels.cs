@@ -201,6 +201,11 @@ internal sealed class MapSnapshot
     internal MapZoomRange ZoomRange { get; private init; } = MapZoomRange.Physical;
     internal ulong? InputOriginSequence { get; }
 
+    internal bool SamePreviewInputs(MapSnapshot current) =>
+        Viewport == current.Viewport && ReferenceEquals(Content, current.Content)
+        && ReferenceEquals(Overlays, current.Overlays)
+        && VisibleSourceIds.SequenceEqual(current.VisibleSourceIds);
+
     internal ProjectedOverlayPlan GetOverlayPlan()
     {
         while (true)

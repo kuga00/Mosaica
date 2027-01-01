@@ -130,7 +130,7 @@ public sealed partial class MapControl
         && _presentationAdapter?.IsSeparatedFrameCurrent(candidate.Identity) == true
         && _panPreviewImage is { IsDisplayEligible: true } preview
         && PanPreviewMatches(candidate.Frame.Viewport)
-        && PanPreviewImage.CanCompositeProgress((_panPreviewRetainedBase ?? preview).Viewport, candidate.Frame.Viewport);
+        && PanPreviewPolicy.CanCompositeProgress((_panPreviewRetainedBase ?? preview).Viewport, candidate.Frame.Viewport);
 
     private void QueueProgressCapture(AdapterFrameCandidate candidate)
     {

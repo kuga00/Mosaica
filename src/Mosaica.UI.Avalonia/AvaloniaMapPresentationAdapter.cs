@@ -447,7 +447,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             || !ImageOriginMatches(target, result) || accepted is null
             || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height)
             return false;
-        if (forDragContinuation) return MapControl.SamePreviewInputs(accepted, target);
+        if (forDragContinuation) return accepted.SamePreviewInputs(target);
         return ReferenceEquals(accepted.Content, target.Content)
             && (compositionWheel ? ReferenceEquals(accepted.Overlays, target.Overlays)
                 : accepted.Overlays.Count == 0 && target.Overlays.Count == 0)
@@ -2723,122 +2723,135 @@ public sealed partial class MapControl
             if (!TryRenderRetainedTilePreview(context)) RenderPanPreview(context);
             return true;
         }
-        var useCurrentCandidateFallback = false;
-        if (candidate is { Identity: { IsComplete: false } })
+        var retainOlderPreview = false;
+        var decisionReason = FrameTracePreviewReason.CandidateIncomplete;
+        if (candidate is { Identity: { IsComplete: false } } progressCandidate)
         {
             var holdSuppressed =
                 System.Threading.Volatile.Read(ref _suppressRetainedFrameForPanPreview) != 0;
             if (candidateTraceContext is not null)
                 holdSuppressedForDecision = holdSuppressed;
-            useCurrentCandidateFallback = holdSuppressed && !_panPreviewHeldForBuffer;
-            if (!useCurrentCandidateFallback && _panPreviewImage is { } offscreenPreview)
+            var fallbackRequired = holdSuppressed && !_panPreviewHeldForBuffer;
+            if (!fallbackRequired && _panPreviewImage is { } offscreenPreview)
             {
                 var previewIntersects = PanPreviewIntersects(
                     offscreenPreview, _panPreviewVisualCenter ?? Center);
                 if (candidateTraceContext is not null)
                     previewIntersectsForDecision = previewIntersects;
-                useCurrentCandidateFallback = !previewIntersects;
+                fallbackRequired = !previewIntersects;
             }
-        }
-        if (useCurrentCandidateFallback && candidate is { } fallbackCandidate)
-        {
-            // This branch handles only incomplete candidates. Do not rasterize
-            // one on the UI thread over a live inertia-wheel placement: it
-            // can contain only the new background and overlays. The next
-            // readiness notification still permits a complete replacement.
-            if (HasCurrentInertiaWheelPlacement())
-            {
-                fallbackCandidate.Frame.Dispose();
-                return true;
-            }
-            // Once the old raster is wholly outside the viewport, never blend
-            // it into or submit it instead of a current candidate. After a
-            // temporary fallback expires, keep the accepted owner alive but
-            // suppress its old pixels until a current frame is accepted.
-            if (candidateTraceContext is { } fallbackTrace)
-            {
-                var fallbackReason = holdSuppressedForDecision == true
-                    ? FrameTracePreviewReason.Suppressed
-                    : FrameTracePreviewReason.Offscreen;
-                RecordFrameTracePreviewDecision(fallbackTrace, new FrameTracePreviewDecision(
-                    FrameTracePreviewSelection.CandidateFallback,
-                    fallbackReason,
-                    traceRequestZoom,
-                    traceCandidateZoom,
-                    tracePreviewZoom,
-                    previewIntersectsForDecision,
-                    holdSuppressedForDecision,
-                    centerMatchesForDecision,
-                    requestZoomMatchesForDecision,
-                    metricsMatchForDecision,
-                    previewZoomMatchesForDecision,
-                    bearingMatchesForDecision,
-                    paddingMatchesForDecision,
-                    candidateCurrentForDecision));
-            }
-            System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
-            QueueTemporaryPreview(fallbackCandidate);
-            RenderWhileWaitingForPreview(context);
-            return true;
-        }
 
-        if (_panPreviewImage is { } retainedPreview
-            && !_isPanning
-            && _panReleaseSnapshot is null
-            && candidate is { Identity: { IsComplete: false } } progressCandidate)
-        {
-            candidateCurrentForDecision = candidateTraceContext is { } currentTrace2
-                ? IsFrameCurrentWithTrace(progressCandidate.Identity, currentTrace2)
-                : _presentationAdapter!.IsFrameCurrent(progressCandidate.Identity);
-            if (candidateCurrentForDecision.Value)
+            var retainedPreview = fallbackRequired ? null : _panPreviewImage;
+            var isMoving = retainedPreview is not null && _isPanning;
+            var canFillBlank = false;
+            if (retainedPreview is not null && !isMoving && _panReleaseSnapshot is null)
             {
-                var previewMatches = _frameTraceCollector is null
-                    ? PanPreviewMatches(progressCandidate.Frame.Viewport)
-                    : PanPreviewMatchesForTrace(
-                        progressCandidate.Frame.Viewport,
-                        out centerMatchesForDecision,
-                        out requestZoomMatchesForDecision);
-                var basis = _panPreviewRetainedBase ?? retainedPreview;
-                var canComposite = previewMatches && (_frameTraceCollector is null
-                    ? PanPreviewImage.CanCompositeProgress(basis.Viewport, progressCandidate.Frame.Viewport)
-                    : CanCompositeProgressForTrace(
-                        basis.Viewport, progressCandidate.Frame.Viewport,
-                        out metricsMatchForDecision, out previewZoomMatchesForDecision,
-                        out bearingMatchesForDecision, out paddingMatchesForDecision));
-                // A visible incompatible preview stays intact until a complete frame can be adopted.
-                // Offscreen/suppressed fallback is handled above; same-coordinate progress may composite below.
-                if (previewMatches)
+                candidateCurrentForDecision = candidateTraceContext is { } currentTrace2
+                    ? IsFrameCurrentWithTrace(progressCandidate.Identity, currentTrace2)
+                    : _presentationAdapter!.IsFrameCurrent(progressCandidate.Identity);
+                if (candidateCurrentForDecision.Value)
                 {
-                    if (canComposite)
-                    {
-                        if (candidateTraceContext is { } compositeTrace)
-                            RecordFrameTracePreviewDecision(compositeTrace, new FrameTracePreviewDecision(
-                                FrameTracePreviewSelection.CompositeProgress,
-                                FrameTracePreviewReason.CompositeEligible,
-                                traceRequestZoom,
-                                traceCandidateZoom,
-                                tracePreviewZoom,
-                                previewIntersectsForDecision,
-                                holdSuppressedForDecision,
-                                centerMatchesForDecision,
-                                requestZoomMatchesForDecision,
-                                metricsMatchForDecision,
-                                previewZoomMatchesForDecision,
-                                bearingMatchesForDecision,
-                                paddingMatchesForDecision,
-                                candidateCurrentForDecision));
-                        QueueProgressCapture(progressCandidate);
-                        RenderPanPreview(context);
-                        return true;
-                    }
+                    var previewMatches = _frameTraceCollector is null
+                        ? PanPreviewMatches(progressCandidate.Frame.Viewport)
+                        : PanPreviewMatchesForTrace(
+                            progressCandidate.Frame.Viewport,
+                            out centerMatchesForDecision,
+                            out requestZoomMatchesForDecision);
+                    var basis = _panPreviewRetainedBase ?? retainedPreview;
+                    canFillBlank = previewMatches && (_frameTraceCollector is null
+                        ? PanPreviewPolicy.CanCompositeProgress(basis.Viewport, progressCandidate.Frame.Viewport)
+                        : CanCompositeProgressForTrace(
+                            basis.Viewport, progressCandidate.Frame.Viewport,
+                            out metricsMatchForDecision, out previewZoomMatchesForDecision,
+                            out bearingMatchesForDecision, out paddingMatchesForDecision));
                 }
             }
-        }
 
-        var retainOlderPreview = false;
-        var retainedPreviewForDecision = _panPreviewImage;
-        var decisionReason = FrameTracePreviewReason.CandidateIncomplete;
-        if (retainedPreviewForDecision is not null)
+            // A composite uses the captured basis. Otherwise use the preview still selected after tracing.
+            var previousUsable = !fallbackRequired && (canFillBlank || _panPreviewImage is not null);
+            var action = PanPreviewPolicy.ChoosePartial(previousUsable, isMoving, canFillBlank);
+            switch (action)
+            {
+                case PanPreviewAction.Replace when fallbackRequired:
+                {
+                    // This branch handles only incomplete candidates. Do not rasterize
+                    // one on the UI thread over a live inertia-wheel placement: it
+                    // can contain only the new background and overlays. The next
+                    // readiness notification still permits a complete replacement.
+                    if (HasCurrentInertiaWheelPlacement())
+                    {
+                        progressCandidate.Frame.Dispose();
+                        return true;
+                    }
+                    // Once the old raster is wholly outside the viewport, never blend
+                    // it into or submit it instead of a current candidate. After a
+                    // temporary fallback expires, keep the accepted owner alive but
+                    // suppress its old pixels until a current frame is accepted.
+                    if (candidateTraceContext is { } fallbackTrace)
+                    {
+                        var fallbackReason = holdSuppressedForDecision == true
+                            ? FrameTracePreviewReason.Suppressed
+                            : FrameTracePreviewReason.Offscreen;
+                        RecordFrameTracePreviewDecision(fallbackTrace, new FrameTracePreviewDecision(
+                            FrameTracePreviewSelection.CandidateFallback,
+                            fallbackReason,
+                            traceRequestZoom,
+                            traceCandidateZoom,
+                            tracePreviewZoom,
+                            previewIntersectsForDecision,
+                            holdSuppressedForDecision,
+                            centerMatchesForDecision,
+                            requestZoomMatchesForDecision,
+                            metricsMatchForDecision,
+                            previewZoomMatchesForDecision,
+                            bearingMatchesForDecision,
+                            paddingMatchesForDecision,
+                            candidateCurrentForDecision));
+                    }
+                    System.Threading.Interlocked.Exchange(ref _suppressRetainedFrameForPanPreview, 1);
+                    QueueTemporaryPreview(progressCandidate);
+                    RenderWhileWaitingForPreview(context);
+                    return true;
+                }
+                case PanPreviewAction.FillBlank:
+                    if (candidateTraceContext is { } compositeTrace)
+                        RecordFrameTracePreviewDecision(compositeTrace, new FrameTracePreviewDecision(
+                            FrameTracePreviewSelection.CompositeProgress,
+                            FrameTracePreviewReason.CompositeEligible,
+                            traceRequestZoom,
+                            traceCandidateZoom,
+                            tracePreviewZoom,
+                            previewIntersectsForDecision,
+                            holdSuppressedForDecision,
+                            centerMatchesForDecision,
+                            requestZoomMatchesForDecision,
+                            metricsMatchForDecision,
+                            previewZoomMatchesForDecision,
+                            bearingMatchesForDecision,
+                            paddingMatchesForDecision,
+                            candidateCurrentForDecision));
+                    QueueProgressCapture(progressCandidate);
+                    RenderPanPreview(context);
+                    return true;
+                case PanPreviewAction.KeepPrevious:
+                    retainOlderPreview = true;
+                    if (_isPanning)
+                        decisionReason = FrameTracePreviewReason.Panning;
+                    else if (candidateTraceContext is not null)
+                        decisionReason = DetermineIncompletePreviewReason(
+                            candidateCurrentForDecision,
+                            holdSuppressedForDecision,
+                            previewIntersectsForDecision,
+                            centerMatchesForDecision,
+                            requestZoomMatchesForDecision,
+                            metricsMatchForDecision,
+                            previewZoomMatchesForDecision,
+                            bearingMatchesForDecision,
+                            paddingMatchesForDecision);
+                    break;
+            }
+        }
+        else if (_panPreviewImage is not null)
         {
             if (_isPanning)
             {
@@ -2849,21 +2862,6 @@ public sealed partial class MapControl
             {
                 retainOlderPreview = true;
                 decisionReason = FrameTracePreviewReason.CandidateAbsent;
-            }
-            else if (!candidate.Identity.IsComplete)
-            {
-                retainOlderPreview = true;
-                if (candidateTraceContext is not null)
-                    decisionReason = DetermineIncompletePreviewReason(
-                        candidateCurrentForDecision,
-                        holdSuppressedForDecision,
-                        previewIntersectsForDecision,
-                        centerMatchesForDecision,
-                        requestZoomMatchesForDecision,
-                        metricsMatchForDecision,
-                        previewZoomMatchesForDecision,
-                        bearingMatchesForDecision,
-                        paddingMatchesForDecision);
             }
             else
             {
@@ -3380,7 +3378,7 @@ public sealed partial class MapControl
             if (reference is null) return PanPreviewCaptureResult.Deferred;
             var accepted = _adapterAcceptedSnapshot;
             if (accepted is not null && _presentationAdapter?.SnapshotForTesting is { } current
-                && !SamePreviewInputs(accepted, current))
+                && !accepted.SamePreviewInputs(current))
                 return PanPreviewCaptureResult.Deferred;
             InvalidatePanBufferGeneration();
             var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, accepted, Bounds.Size);
@@ -3620,7 +3618,7 @@ public sealed partial class MapControl
     {
         if (_panPreviewImage is not { } preview || _panPreviewCandidateIdentity is not null) return PressPreviewPreparation.Ready;
         if (preview.InputSnapshot is { } basis && _presentationAdapter?.SnapshotForTesting is { } current
-            && !SamePreviewInputs(basis, current))
+            && !basis.SamePreviewInputs(current))
         {
             ClearPanPreview(preserveSingle: true);
             return PressPreviewPreparation.Ready;

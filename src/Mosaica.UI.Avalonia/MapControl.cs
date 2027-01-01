@@ -1819,13 +1819,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         var prior = _panReleaseSnapshot;
         if (prior is not null && snapshot.IsRunning && snapshot.Camera == _panReleaseCamera
-            && SamePreviewInputs(prior, snapshot)) return;
+            && prior.SamePreviewInputs(snapshot)) return;
         if (prior is not null)
         {
             ClearPanPreview();
             return;
         }
-        if (_isPanning && _panPreviewImage?.InputSnapshot is { } basis && !SamePreviewInputs(basis, snapshot))
+        if (_isPanning && _panPreviewImage?.InputSnapshot is { } basis && !basis.SamePreviewInputs(snapshot))
         {
             ClearPanPreview(preserveSingle: true);
             _panPreviewCaptureAttempted = false;

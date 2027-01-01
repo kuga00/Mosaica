@@ -311,13 +311,27 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
         // A partial frame can contain only background while tiles are loading.
         // Keep the complete map visible wherever its transformed image still overlaps.
-        if (!image.Complete && _visible is { Complete: true } visible
-            && ReferenceEquals(visible.Content, image.Content)
-            && OverlapsViewport(visible, viewport))
+        if (!image.Complete)
         {
-            if (TryFillBlank(image, visible, snapshot, viewport))
-                ReportPresented(snapshot, false, image.Sequence);
-            return;
+            var visible = _visible;
+            var previousUsable = visible is { Complete: true }
+                && ReferenceEquals(visible.Content, image.Content)
+                && OverlapsViewport(visible, viewport);
+            var canFillBlank = previousUsable && snapshot.Revision == _view.Revision
+                && image.Range.Visible == viewport
+                && PanPreviewPolicy.CanCompositeProgress(visible!.Range.Visible, viewport);
+            var isMoving = canFillBlank && _view.IsPanning;
+            var action = PanPreviewPolicy.ChoosePartial(previousUsable, isMoving, canFillBlank);
+            switch (action)
+            {
+                case PanPreviewAction.FillBlank:
+                case PanPreviewAction.KeepPrevious when canFillBlank:
+                    if (TryFillBlank(image, visible!, viewport, action))
+                        ReportPresented(snapshot, false, image.Sequence);
+                    return;
+                case PanPreviewAction.KeepPrevious:
+                    return;
+            }
         }
 
         _visible = image;
@@ -327,19 +341,14 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
     }
 
-    private bool TryFillBlank(RenderedMap image, RenderedMap visible, MapSnapshot snapshot, ViewportSnapshot viewport)
+    private bool TryFillBlank(RenderedMap image, RenderedMap visible, ViewportSnapshot viewport, PanPreviewAction action)
     {
-        if (snapshot.Revision != _view.Revision || image.Range.Visible != viewport
-            || !CanKeepFill(visible, image.Content, viewport)
-            || visible.Range.Visible.Camera.Zoom != viewport.Camera.Zoom)
-            return false;
-
         var old = ImageTransform(visible.Range.Draw, viewport);
         var covered = new Rect(old.OffsetX, old.OffsetY, visible.Bitmap.Width, visible.Bitmap.Height);
         var size = viewport.Metrics.LogicalSize;
         if (covered.Contains(new Rect(0, 0, size.Width, size.Height))) return false;
 
-        if (_view.IsPanning)
+        if (action == PanPreviewAction.KeepPrevious)
         {
             // The last partial frame may arrive before release and already have consumed its request.
             if (_deferredFill is null || image.Sequence > _deferredFill.Sequence) _deferredFill = image;

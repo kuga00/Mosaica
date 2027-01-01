@@ -1050,7 +1050,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private static bool SameLateSingleInputs(PresentationPacket left, PresentationPacket right) =>
         left.Viewport.Camera == right.Viewport.Camera && left.Overlay is { } basis && right.Overlay is { } current
-        && MapControl.SamePreviewInputs(basis, current);
+        && basis.SamePreviewInputs(current);
 
     internal bool RetireIncompatibleLateSingle(MapSnapshot? snapshot, ViewportMetrics surface)
     {
@@ -1058,7 +1058,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         lock (_lateSingleGate)
         {
             if (_lateSingle?.Packet is not { } packet) return false;
-            if (snapshot is { IsRunning: true } && MapControl.SamePreviewInputs(packet.Overlay!, snapshot)
+            if (snapshot is { IsRunning: true } && packet.Overlay!.SamePreviewInputs(snapshot)
                 && packet.Position.LogicalSize == surface.LogicalSize && packet.Position.DeviceScale == surface.DeviceScale)
                 return false;
             retired = packet;

@@ -14,21 +14,27 @@ internal sealed partial class TouchCheck
 
     internal static int RunOverlaySuite()
     {
+        var overlays = RunProbeCases("overlay", ["changes", "parity-resize", "motion", "close", "progress",
+            "touch-edits", "glide-edits", "fill-edits", "late-resize"]);
+        var clicks = RunProbeCases("click", ["display", "fill", "mouse", "touch", "touch-double", "notify", "resize"]);
+        return overlays == 0 && clicks == 0 ? 0 : 1;
+    }
+
+    private static int RunProbeCases(string category, string[] scenarios)
+    {
         int failed = 0;
-        string[] scenarios = ["changes", "parity-resize", "motion", "close", "progress", "touch-edits",
-            "glide-edits", "fill-edits", "late-resize"];
         foreach (var scenario in scenarios)
         {
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
             if (System.IO.Path.GetFileNameWithoutExtension(start.FileName) == "dotnet")
                 start.ArgumentList.Add(typeof(Program).Assembly.Location);
-            start.ArgumentList.Add("--overlay-check");
+            start.ArgumentList.Add($"--{category}-check");
             start.ArgumentList.Add(scenario);
             using var process = Process.Start(start)!;
             process.WaitForExit();
             if (process.ExitCode != 0) failed++;
         }
-        Console.WriteLine($"OVERLAY CHECK passed={scenarios.Length - failed} failed={failed} skipped=0");
+        Console.WriteLine($"{category.ToUpperInvariant()} CHECK passed={scenarios.Length - failed} failed={failed} skipped=0");
         return failed == 0 ? 0 : 1;
     }
 

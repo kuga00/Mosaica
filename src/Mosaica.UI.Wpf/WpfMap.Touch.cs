@@ -39,6 +39,8 @@ internal sealed partial class WpfMap
         var device = e.TouchDevice;
         if (_closing || _touchDevices.ContainsKey(device.Id)) return;
 
+        var canClick = !_touch.HasContacts && !_touchFlick.IsGliding && _glide is null && !_input.IsPanning;
+        _touchClick = null;
         if (!_touch.HasContacts)
         {
             var epoch = ++_touchEpoch;
@@ -66,6 +68,7 @@ internal sealed partial class WpfMap
         var time = TouchTime();
         if (_touchBasis is not { } basis || !_touch.Press(device.Id, point, time, basis)) return;
         _touchFlick.Press(point, time, _touch.Count, _touch.Suppressed, _touchDevices.Count != 0, unchecked((uint)e.Timestamp));
+        if (canClick) _touchClick = BeginClick(point, 12);
         _touchDevices.Add(device.Id, device);
         device.Deactivated += OnTouchDeactivated;
         if (!CaptureTouch(device) || _touch.Suppressed) CancelTouch();
@@ -95,15 +98,21 @@ internal sealed partial class WpfMap
         var point = ToScreen(e.GetTouchPoint(this).Position);
         var time = TouchTime();
         var flick = _touchFlick.SampleRelease(point, time, _touch.Count, _touch.Suppressed, unchecked((uint)e.Timestamp));
-        var tap = _touch.Release(device.Id, point, time, basis);
+        var tap = _touch.Release(device.Id, point, time, basis, out var singleTap);
+        var press = _touchClick;
+        _touchClick = null;
+        var captured = ReferenceEquals(device.Captured, this);
         _touchFlick.StartGlide(flick, point, tap is not null, _touch.HasStartedDrag, _touch.HasWork, _touchChanged);
         ForgetTouch(device);
-        if (ReferenceEquals(device.Captured, this)) ReleaseTouchCapture(device);
+        if (captured) ReleaseTouchCapture(device);
         if (!IsCurrentTouchEpoch(epoch)) return;
         if (tap is { } request && basis.Snapshot.Camera.Zoom < basis.Snapshot.ZoomRange.Maximum)
             SendTouch(epoch, request);
         else
+        {
             FinishTouchFrame();
+            if (singleTap && captured) QueueClick(press);
+        }
     }
 
     protected override void OnLostTouchCapture(TouchEventArgs e)
@@ -205,6 +214,7 @@ internal sealed partial class WpfMap
     {
         var wasActive = TouchOwnsInput || _touchFlick.IsGliding;
         _touchEpoch++;
+        _touchClick = null;
         _touchFlick.Clear();
         _touchChanged = false;
         if (releaseCaptures)

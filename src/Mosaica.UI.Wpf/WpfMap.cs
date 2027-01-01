@@ -44,7 +44,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         _adapter = new WpfMapAdapter(this, camera, viewport);
         Children.Insert(1, _adapter.OverlayVisual);
         _model = new MapModel(_adapter, camera, viewport);
-        _model.BindOwnedOverlays(_adapter.PrepareOverlays, static (_, _, _) => []);
+        _model.BindOwnedOverlays(_adapter.PrepareOverlays, HitTestDisplayedOverlays);
         _model.PresentationFaulted += (_, args) => ReportFault(args.Exception);
         _model.SetContent(content.Content);
         SizeChanged += (_, _) => UpdateSize();
@@ -109,6 +109,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         var scale = dpi?.DpiScaleX ?? visualScale;
         if (current.Width == ActualWidth && current.Height == ActualHeight && current.DeviceScale == scale) return;
 
+        InvalidateClicks();
         StopGlide();
         CancelTouch();
         if (_closing || ActualWidth <= 0 || ActualHeight <= 0) return;
@@ -179,6 +180,8 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     {
         base.OnMouseLeftButtonDown(e);
         if (BlockMouseForTouch(e) || _closing) return;
+        var canClick = _glide is null && !_touchFlick.IsGliding && e.ClickCount != 2;
+        _mouseClick = null;
         StopTouchGlide();
         StopGlide();
         if (BlockMouseForTouch(e) || _closing || !CaptureMouse()) return;
@@ -187,7 +190,11 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         _releaseVelocity.Clear();
         _releaseVelocity.Record(TimeSpan.Zero, point, unchecked((uint)e.Timestamp));
         if (e.ClickCount == 2) _input.BeginDoubleClick(point);
-        else BeginPan(point);
+        else
+        {
+            BeginPan(point);
+            if (canClick && IsMouseCaptured) _mouseClick = BeginClick(point, 4);
+        }
         e.Handled = true;
     }
 
@@ -203,6 +210,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         base.OnMouseMove(e);
         if (BlockMouseForTouch(e) || _closing || (!_input.IsPanning && _input.DoubleClickOrigin is null)) return;
         var point = ToScreen(e.GetPosition(this));
+        if (_mouseClick is { } click && click.Point != point) _mouseClick = null;
         if (_input.DoubleClickOrigin is { } origin)
         {
             e.Handled = true;
@@ -238,16 +246,22 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
             return;
         }
         if (!_input.IsPanning) return;
+        var point = ToScreen(e.GetPosition(this));
+        var press = _mouseClick;
+        _mouseClick = null;
+        var clicked = !_closing && IsMouseCaptured && press?.Point == point;
         _input.EndPan();
-        if (_closing || !IsMouseCaptured || !StartGlide(ToScreen(e.GetPosition(this)), unchecked((uint)e.Timestamp)))
-            EndPan();
+        var gliding = !_closing && IsMouseCaptured && StartGlide(point, unchecked((uint)e.Timestamp));
+        if (!gliding) EndPan();
         ReleaseMouseCapture();
+        if (clicked && !gliding) QueueClick(press);
         e.Handled = true;
     }
 
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        _mouseClick = null;
         _input.CancelDoubleClick();
         _releaseVelocity.Clear();
         if (_input.IsPanning) EndPan();
@@ -322,6 +336,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _closing = true;
+        InvalidateClicks();
         StopGlide();
         CancelTouch(releaseCaptures: true);
         _input.CancelDoubleClick();

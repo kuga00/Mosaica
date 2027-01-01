@@ -24,6 +24,14 @@ internal sealed class WpfOverlayLayer(WpfMap view)
 
     internal FrameworkElement Visual => _visual;
 
+    internal IReadOnlyList<MapOverlay> HitTest(SKRect screenClip, double x, double y, double tolerance)
+    {
+        if (_displayed is not { } image) return Array.Empty<MapOverlay>();
+        var transform = _visual.RenderTransform.Value;
+        return MapHitGeometry.HitTestTransformed(image.Raster.Drawn, image.Raster.Clip, screenClip,
+            transform.M11, transform.OffsetX, transform.OffsetY, x, y, tolerance);
+    }
+
     internal void Prepare(IReadOnlyList<MapOverlay> overlays)
     {
         view.Dispatcher.VerifyAccess();
@@ -95,15 +103,15 @@ internal sealed class WpfOverlayLayer(WpfMap view)
             _pending = null;
             try
             {
-                var bitmap = await Task.Run(() => Draw(request));
+                var raster = await Task.Run(() => Draw(request));
                 if (_destination is not { } destination || !CanPresent(request)) continue;
                 _lastPresented = request.Sequence;
-                if (bitmap is null)
+                if (raster is null)
                     Clear();
                 else
                 {
-                    _displayed = new Image(request, bitmap);
-                    _visual.Present(_displayed.Bitmap, Placement(request.Draw, destination));
+                    _displayed = new Image(request, raster);
+                    _visual.Present(raster.Bitmap, Placement(request.Draw, destination));
                 }
             }
             catch (Exception error)
@@ -133,7 +141,7 @@ internal sealed class WpfOverlayLayer(WpfMap view)
         ReferenceEquals(request.Snapshot.Content, snapshot.Content)
         && request.Snapshot.Viewport == snapshot.Viewport;
 
-    private static BitmapSource? Draw(Request request)
+    private static Raster? Draw(Request request)
     {
         var snapshot = request.Snapshot;
         var metrics = request.Draw.Metrics;
@@ -147,13 +155,17 @@ internal sealed class WpfOverlayLayer(WpfMap view)
         if (plan.Items.Count == 0) return null;
         using var target = SkiaRenderSurface.CreateOwned(metrics);
         target.Canvas.Clear(SKColors.Transparent);
-        SkiaOverlayRenderer.RenderCapturingDrawn(target, request.Draw, plan, snapshot.Overlays,
-            preparedImages: request.Images);
+        var drawn = new List<DrawnOverlay>();
+        SkiaOverlayRenderer.RenderCapturingDrawn(target, request.Draw, plan, snapshot.Overlays, drawn, request.Images);
         using var pixels = target.OwnedSurface!.PeekPixels();
         // Avoid retaining a bitmap when clipping or transparent paint leaves the surface empty.
         foreach (var pixel in MemoryMarshal.Cast<byte, uint>(pixels.GetPixelSpan()))
-            if (pixel != 0)
-                return MapBitmap.Freeze(pixels, metrics.DeviceScale * 96, metrics.DeviceScale * 96);
+        {
+            if (pixel == 0) continue;
+            var bitmap = MapBitmap.Freeze(pixels, metrics.DeviceScale * 96, metrics.DeviceScale * 96);
+            var clip = SKRect.Create((float)Math.Min(size.Width, bitmap.Width), (float)Math.Min(size.Height, bitmap.Height));
+            return new Raster(bitmap, clip, drawn.AsReadOnly());
+        }
         return null;
     }
 
@@ -166,7 +178,9 @@ internal sealed class WpfOverlayLayer(WpfMap view)
     private sealed record Request(ulong Sequence, MapSnapshot Snapshot, ViewportSnapshot Visible, ViewportSnapshot Draw,
         IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? Images, CancellationToken Token);
 
-    private sealed record Image(Request Request, BitmapSource Bitmap);
+    private sealed record Raster(BitmapSource Bitmap, SKRect Clip, IReadOnlyList<DrawnOverlay> Drawn);
+
+    private sealed record Image(Request Request, Raster Raster);
 
     private sealed class OverlayVisual : FrameworkElement
     {

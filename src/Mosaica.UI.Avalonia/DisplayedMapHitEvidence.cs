@@ -18,16 +18,8 @@ internal sealed record DisplayedMapHitEvidence(long Epoch, PresentationStamp Sta
     SKRect Clip, IReadOnlyList<DrawnOverlay> Drawn)
 {
     internal long DeliveryEpoch { get; init; }
-    internal bool Contains(double x, double y) => x >= Clip.Left && x < Clip.Right && y >= Clip.Top && y < Clip.Bottom;
-    internal LngLat Location(double x, double y) =>
-        WebMercator.Unproject(new ScreenProjector(Viewport).Unproject(new ScreenPoint(x, y)));
-
-    internal IReadOnlyList<MapOverlay> HitTest(double x, double y, double tolerance)
-    {
-        if (!Contains(x, y)) return Array.Empty<MapOverlay>();
-        var hits = new List<MapOverlay>();
-        for (int i = Drawn.Count - 1; i >= 0; i--)
-            if (Drawn[i].Hits((float)x, (float)y, tolerance, Clip)) hits.Add(Drawn[i].Item.Source);
-        return hits.Count == 0 ? Array.Empty<MapOverlay>() : hits.AsReadOnly();
-    }
+    internal bool Contains(double x, double y) => MapHitGeometry.Contains(Clip, x, y);
+    internal LngLat Location(double x, double y) => MapHitGeometry.Location(Viewport, x, y);
+    internal IReadOnlyList<MapOverlay> HitTest(double x, double y, double tolerance) =>
+        MapHitGeometry.HitTest(Drawn, Clip, x, y, tolerance);
 }

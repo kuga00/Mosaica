@@ -24,6 +24,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private bool _panDeferred;
     private RenderRequest? _pending;
     private RenderedMap? _visible;
+    private ViewportSnapshot? _displayedViewport;
+    private bool _scaledPreview;
+    private CancellationToken _presentationToken;
     private RenderedMap? _deferredFill;
     private long? _fillSequence;
     private Task _worker = Task.CompletedTask;
@@ -62,6 +65,17 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     internal FrameworkElement OverlayVisual => _overlays.Visual;
     internal void PrepareOverlays(IReadOnlyList<MapOverlay> overlays) => _overlays.Prepare(overlays);
 
+    internal ViewportSnapshot? DisplayedViewport(MapSnapshot snapshot) =>
+        _running && !_presentationToken.IsCancellationRequested
+        && _visible is { } image && ReferenceEquals(image.Content, snapshot.Content)
+        && _displayedViewport is { } viewport && image.Range.Visible.Metrics == viewport.Metrics
+        && viewport.Metrics == new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height),
+            snapshot.Viewport.DeviceScale)
+            ? viewport : null;
+
+    internal IReadOnlyList<MapOverlay> HitTestOverlays(SKRect clip, double x, double y, double tolerance) =>
+        _overlays.HitTest(clip, x, y, tolerance);
+
     internal void RequestCamera(MapCamera camera) =>
         CameraRequested?.Invoke(this, new MapCameraRequestedEventArgs(camera, ++_inputSequence));
 
@@ -84,8 +98,16 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         if (_disposed || _view.IsClosing || !snapshot.IsRunning) return;
 
+        _presentationToken = cancellationToken;
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         var content = snapshot.Content;
+        if (_applied is { } applied && (applied.Viewport != snapshot.Viewport
+            || !ReferenceEquals(applied.Content, content)))
+        {
+            _view.InvalidateClicks();
+            _displayedViewport = null;
+            _scaledPreview = false;
+        }
         _overlays.Update(snapshot, viewport, _view.IsPanning, cancellationToken);
         if (_applied is { } previous && SameMapInputs(previous, snapshot))
         {
@@ -124,7 +146,11 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         }
 
         if (_visible is { } visible && ReferenceEquals(visible.Content, content))
-            _view.MoveBitmap(ImageTransform(visible.Range.Draw, viewport));
+        {
+            var transform = ImageTransform(visible.Range.Draw, viewport);
+            RecordDisplayedViewport(viewport, transform);
+            _view.MoveBitmap(transform);
+        }
 
         if (_panDeferred) return;
         _view.SetAttribution(string.Join(" · ", snapshot.Attribution.Entries.Select(entry => entry.DisplayText)));
@@ -362,8 +388,19 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _visible = image;
         _deferredFill = null;
         _fillSequence = null;
-        _view.PresentBitmap(image.Bitmap, ImageTransform(image.Range.Draw, viewport));
+        var transform = ImageTransform(image.Range.Draw, viewport);
+        RecordDisplayedViewport(viewport, transform);
+        _view.PresentBitmap(image.Bitmap, transform);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
+    }
+
+    private void RecordDisplayedViewport(ViewportSnapshot viewport, Matrix transform)
+    {
+        // As with Avalonia's wheel preview, entering a scaled presentation retires queued clicks.
+        var scaled = transform.M11 != 1;
+        if (scaled && !_scaledPreview) _view.InvalidateClicks();
+        _scaledPreview = scaled;
+        _displayedViewport = viewport;
     }
 
     private bool TryFillBlank(RenderedMap image, RenderedMap visible, ViewportSnapshot viewport, PanPreviewAction action)
@@ -431,6 +468,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         var worker = await _dispatcher.InvokeAsync(() =>
         {
+            _view.InvalidateClicks();
+            _displayedViewport = null;
+            _scaledPreview = false;
             _running = false;
             _session.FrameInvalidated -= OnInvalidated;
             _pending = null;

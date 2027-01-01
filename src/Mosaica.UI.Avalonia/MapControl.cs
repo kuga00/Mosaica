@@ -672,7 +672,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         _hitTopLevel = TopLevel.GetTopLevel(this);
         if (_hitTopLevel is { } hitTopLevel) hitTopLevel.ScalingChanged += OnHitScalingChanged;
         StartStyleRequestIfReady(Bounds.Size);
-        if (!EndPanInertia(commit: false)) ResetWheelInput();
+        if (!EndPanInertia(commit: false, allowPanViewportRestore: false)) ResetWheelInput();
         AttachPresentationAdapter();
         UpdatePresentationViewport(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling());
         RequestInvalidate();
@@ -691,7 +691,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return;
         }
 
-        StopPointerInteraction();
+        StopPointerInteraction(allowPanViewportRestore: false);
         CancelStyleRequest();
         _styleEntryArrangedSize = null;
         DetachPresentationAdapter();
@@ -1152,7 +1152,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             return new ValueTask(existing);
         }
 
-        StopPointerInteraction();
+        StopPointerInteraction(allowPanViewportRestore: false);
         EndCompositionPresentation(PresentationInvalidation.Dispose);
         _disposed = true;
         _appliedMapStyle = null;
@@ -1633,7 +1633,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
     }
 
-    private void StopPointerInteraction(bool ordinaryRelease = false)
+    private void StopPointerInteraction(bool ordinaryRelease = false, bool allowPanViewportRestore = true)
     {
         _clickPress = null;
         var resumedRelease = ordinaryRelease ? _resumedDrag : null;
@@ -1645,7 +1645,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         if (!ordinaryRelease || !stationaryNaturalRelease && _compositionHandler?.PressHold is { HasMoved: false })
             ClearPressPresentationHold();
         CancelDoubleClickCandidate();
-        if (EndPanInertia(commit: false)) return;
+        if (EndPanInertia(commit: false, allowPanViewportRestore: allowPanViewportRestore)) return;
         if (!ordinaryRelease) ClearInertiaRelease();
         if (!ordinaryRelease) ResetWheelInput();
         _panInertiaSamples.Clear();
@@ -1666,7 +1666,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             if ((finalInputCenter ?? _panPreviewCenter) is { } center)
             {
                 var camera = new MapCamera(center, Zoom);
-                HoldVisiblePreviewForPanRelease(camera);
+                var holdForRestore = allowPanViewportRestore && _presentationAdapter is { } adapter
+                    && adapter.SnapshotForPanRelease?.Camera == camera
+                    && adapter.ReadConditionalCameraStart()?.Camera == camera
+                    && !adapter.IsCurrentPanBufferCenter(camera.Center);
+                HoldVisiblePreviewForPanRelease(camera, holdOrdinaryPreview: holdForRestore);
                 _panReleaseRequestInProgress = _panReleaseSnapshot is not null;
                 try
                 {
@@ -1712,6 +1716,28 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
             pointer.Capture(null);
         }
         if (stationaryMarkerRelease || stationaryNaturalRelease || stationaryVisibleRelease) RequestInvalidate();
+    }
+
+    internal bool RestoreCommittedPanViewport(AvaloniaMapPresentationAdapter adapter, ulong sequence)
+    {
+        if (_disposed || _isPanning || !this.IsAttachedToVisualTree()
+            || !ReferenceEquals(_presentationAdapter, adapter)) return false;
+        if (!adapter.RestoreCommittedPanViewport(sequence, out var failed))
+        {
+            if (failed && _panReleaseSnapshot is not null)
+            {
+                ClearPanPreview(suppressAcceptedFrame: false, preserveSingle: true);
+                RequestAdapterInvalidateSafe();
+            }
+            return false;
+        }
+        // A drag may have already consumed the aligned submission for its preview.
+        // Reopen frame acquisition on that submission without requesting another viewport.
+        if (adapter.GetAcquisitionRequest() is { } request
+            && (request == _lastAcquisition || request == _lastWorkerRequest))
+            adapter.RetryAcquisition(request);
+        RequestAdapterInvalidateSafe();
+        return true;
     }
 
     internal void ResetWheelInput()

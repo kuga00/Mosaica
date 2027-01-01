@@ -110,6 +110,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private ulong? _activeApplyRevision;
     private long _applyAttempt;
     private bool _hasOutstandingPanBufferSubmission;
+    private long? _committedPanViewportGeneration;
+    private (ulong Input, long Generation)? _failedPanViewportRestore;
     private bool _disposed;
     private bool _unavailable;
     private int _disposeStarted;
@@ -661,10 +663,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             }
         }
         var sequence = result.InputSequence;
+        var restorePanViewport = result.Outcome is HostingInputOriginOutcome.NoOp or HostingInputOriginOutcome.Rejected;
         Dispatcher.UIThread.Post(() =>
         {
             lock (_gate)
                 if (_disposed || _unavailable || !_attached || _stopped || sequence != _inputSequence) return;
+            if (restorePanViewport) _control.RestoreCommittedPanViewport(this, sequence);
             _control.OnHoldInputResolved(this, sequence, required, origin, camera, viewport);
         });
     }
@@ -929,6 +933,50 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         return Math.Abs(dx) <= epsilon && Math.Abs(target.Y - camera.CenterWorld.Y) <= epsilon;
     }
 
+    internal bool RestoreCommittedPanViewport(ulong sequence, out bool failed)
+    {
+        failed = false;
+        MapSnapshot snapshot;
+        lock (_gate)
+        {
+            if (_disposed || _unavailable || _stopped || !_attached || sequence != _inputSequence
+                || _activeApplyRevision is not null || !_hasOutstandingPanBufferSubmission
+                || _failedPanViewportRestore == (sequence, _sessionGeneration)
+                || _snapshot is not { IsRunning: true } current
+                || !ReferenceEquals(current, _lastSuccessfullyAppliedSnapshot)) return false;
+            snapshot = current;
+        }
+
+        // This is a formal frame at the committed camera, using the existing content.
+        try
+        {
+            if (!IsCurrentPanBufferCenter(snapshot.Camera.Center))
+                _session.SetViewport(PanBufferViewport.Create(snapshot));
+        }
+        catch (Exception exception) when (!IsProcessFatal(exception))
+        {
+            RecordRenderStageFault(exception);
+            lock (_gate) _failedPanViewportRestore = (sequence, _sessionGeneration);
+            failed = true;
+            return false;
+        }
+        lock (_gate)
+        {
+            _sessionGeneration = _session.Generation;
+            _panBufferGeneration = null;
+            _hasOutstandingPanBufferSubmission = false;
+            _committedPanViewportGeneration = _sessionGeneration;
+        }
+        return true;
+    }
+
+    internal bool IsCommittedPanViewportFrame(AdapterFrameIdentity identity)
+    {
+        lock (_gate)
+            return identity.IsComplete && identity.SessionGeneration == _committedPanViewportGeneration
+                && IsFrameCurrentLocked(identity);
+    }
+
     internal bool RequestPanBuffer(LngLat center, Func<bool>? deferredStillCurrent = null, bool renewPresentation = false)
     {
         MapSnapshot? snapshot;
@@ -950,6 +998,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             _sessionGeneration = _session.Generation;
             _panBufferGeneration = _sessionGeneration;
             _hasOutstandingPanBufferSubmission = true;
+            _committedPanViewportGeneration = null;
         }
         return true;
     }
@@ -1019,6 +1068,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     }
 
     internal long? PanBufferGeneration { get { lock (_gate) return _panBufferGeneration; } }
+
+    internal bool HasOutstandingPanBufferSubmission { get { lock (_gate) return _hasOutstandingPanBufferSubmission; } }
 
     internal AdapterFrameCandidate? TryAcquireFrameCandidate()
     {
@@ -1431,6 +1482,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             // outstanding correlation records.
             _lastInputViewport = snapshot.Viewport;
             _panBufferGeneration = null;
+            _committedPanViewportGeneration = null;
             attached = _attached;
             if (!snapshot.IsRunning || snapshot.Content is null)
             {
@@ -1678,6 +1730,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         _sessionConfiguredContent = null;
         _lastSuccessfullyAppliedSnapshot = null;
         _lastModelChange = null;
+        _committedPanViewportGeneration = null;
         _sessionContentReuseEligible = false;
         _forceSetContentAfterFailedApply = false;
         _hasOutstandingPanBufferSubmission = false;
@@ -4392,13 +4445,17 @@ public sealed partial class MapControl
         // Only this path may enter the live adapter's gate. Re-evaluate
         // after any callback at the existing admission boundaries.
         BeforeAdmissionCurrentCheckForTesting?.Invoke();
-        var isCurrent = _presentationAdapter!.IsFrameCurrent(candidate);
+        var adapter = _presentationAdapter!;
+        var isCurrent = adapter.IsFrameCurrent(candidate);
         var identity = ToAdmissionIdentity(candidate);
         if (FrameAdmissionPolicy.RejectCandidate(isCurrent, identity) is { } rejected)
             return rejected;
-        return FrameAdmissionPolicy.Compare(identity,
-            _adapterFrameIdentity is { } accepted ? ToAdmissionIdentity(accepted) : null,
-            allowNewerIncomplete);
+        FrameAdmissionIdentity? previous = _adapterFrameIdentity is { } accepted ? ToAdmissionIdentity(accepted) : null;
+        // A pan round trip can complete at the same model revision under a new session generation.
+        if (previous is { } displayed && displayed.SnapshotRevision == identity.SnapshotRevision
+            && adapter.IsCommittedPanViewportFrame(candidate))
+            previous = displayed with { SessionGeneration = identity.SessionGeneration };
+        return FrameAdmissionPolicy.Compare(identity, previous, allowNewerIncomplete);
     }
 
     private static FrameAdmissionIdentity ToAdmissionIdentity(AdapterFrameIdentity identity) =>

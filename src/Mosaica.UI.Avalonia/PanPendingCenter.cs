@@ -63,9 +63,9 @@ public sealed partial class MapControl
     private bool NeedsInertiaPanBuffer(PanInertiaRun run)
     {
         if (run.TileBasis is { } basis)
-            return !PanPreviewViewportIntersects(basis.Source, run.Center) || ReachedPanBufferThreshold(basis.Source, run.Center);
+            return !PanPreviewViewportIntersects(basis.Source, run.Center) || ShouldRequestPanBufferWhileMoving(basis.Source, run.Center);
         return _panPreviewImage is not { IsDisplayEligible: true, HasImage: true } preview
-            || !PanPreviewIntersects(preview, run.Center) || ReachedPanBufferThreshold(preview.Viewport, run.Center);
+            || !PanPreviewIntersects(preview, run.Center) || ShouldRequestPanBufferWhileMoving(preview.Viewport, run.Center);
     }
 
     private LngLat PredictInertiaPanCenter(PanInertiaRun run)
@@ -82,21 +82,17 @@ public sealed partial class MapControl
         if (_panPreviewImage is not { } preview || _panPreviewVisualCenter is not { } visualCenter
             || _panPreviewCenter is not { } requested || preview.Viewport.Camera.Zoom != Zoom)
             return false;
-        var marginX = (preview.Viewport.Metrics.LogicalSize.Width - Bounds.Width) / 2;
-        var marginY = (preview.Viewport.Metrics.LogicalSize.Height - Bounds.Height) / 2;
-        if (marginX <= 0 || marginY <= 0) return false;
-        if (!ReachedPanBufferThreshold(preview.Viewport, visualCenter) && PanPreviewIntersects(preview, visualCenter))
+        if (!ShouldRequestPanBufferWhileMoving(preview.Viewport, visualCenter) && PanPreviewIntersects(preview, visualCenter))
             return false;
         center = requested;
         return true;
     }
 
-    private bool ReachedPanBufferThreshold(ViewportSnapshot viewport, LngLat center)
+    private bool ShouldRequestPanBufferWhileMoving(ViewportSnapshot viewport, LngLat center)
     {
         var image = viewport.Metrics.LogicalSize;
-        if (image.Width <= Bounds.Width || image.Height <= Bounds.Height) return false;
         var offset = PanPreviewOffset(viewport, center);
-        return PanBufferViewport.ReachedThreshold(image, new SizeD(Bounds.Width, Bounds.Height), offset.X, offset.Y);
+        return PanBufferViewport.ShouldRequestWhileMoving(image, new SizeD(Bounds.Width, Bounds.Height), offset.X, offset.Y);
     }
 
     private bool IsCurrentPanCenterContext(PendingPanCenter pending) =>

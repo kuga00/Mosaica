@@ -23,6 +23,7 @@ public sealed partial class D1PresentationAdapterTests
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             await using var control = new MapControl { DirectAdapterFramesForTesting = true };
+            using var releaseFrame = new ManualResetEventSlim();
             var window = new Window { Width = 320, Height = 320, Content = control, Background = Brushes.Blue };
             window.Show();
             try
@@ -39,6 +40,11 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Equal(mapPixel, BackgroundFillPixel(window, 160, 160));
                 using (var ready = control.AdapterFrameLifetimeForTesting!.TryAcquirePresentationReference()!)
                     _ = ready.GetBufferedImage();
+                // Keep the retained image in place until both pixels have been sampled.
+                adapter.BeforeRequestedFrameForTesting = _ =>
+                {
+                    if (!releaseFrame.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                };
                 window.MouseDown(new Point(160, 160), MouseButton.Left);
                 window.MouseMove(new Point(160, 180));
                 Assert.True(control.IsPanningForTesting);
@@ -51,11 +57,16 @@ public sealed partial class D1PresentationAdapterTests
                     control.PanPreviewOffsetForTesting!.Value, control.Bounds.Size);
                 Assert.InRange(shifted.Top, 99, 101);
                 using var frame = window.CaptureRenderedFrame();
+                Assert.Same(preview, control.PanPreviewImageForTesting);
                 using var bitmap = Decode(frame);
                 Assert.Equal(mapPixel, bitmap.GetPixel(160, 250));
                 Assert.Equal(new SKColor(edgeR, edgeG, edgeB), bitmap.GetPixel(160, 20));
             }
-            finally { window.Close(); }
+            finally
+            {
+                releaseFrame.Set();
+                window.Close();
+            }
         });
 
     [Fact]

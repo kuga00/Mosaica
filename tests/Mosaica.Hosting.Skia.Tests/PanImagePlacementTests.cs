@@ -54,36 +54,10 @@ public sealed class PanImagePlacementTests
     }
 
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(45, false)]
-    [InlineData(135, true)]
-    [InlineData(-135, true)]
-    public void RedrawThresholdMeasuresFromTheSuppliedWpfReference(double longitude, bool expected)
-    {
-        var reference = Viewport(0, 0, 0, 400, 400, 1.25);
-        var target = Viewport(longitude, 0, 0, 400, 400, 1.25);
-
-        Assert.Equal(expected, PanBufferViewport.ReachedThreshold(reference, target, new SizeD(800, 800)));
-    }
-
-    [Theory]
-    [InlineData(800, 100, 0, true)]
-    [InlineData(800, 99.99999999999999, 0, false)]
-    [InlineData(800, 0, -100, true)]
-    [InlineData(400, 0, -100, false)]
-    public void RedrawThresholdChecksHalfTheMarginOnBothAxes(
-        double imageWidth, double x, double y, bool expected)
-    {
-        var image = new SizeD(imageWidth, 800);
-        var visible = new SizeD(400, 400);
-
-        Assert.Equal(expected, PanBufferViewport.ReachedThreshold(image, visible, x, y));
-    }
-
-    [Theory]
     [InlineData(400, 400, 0, 0, true)]
     [InlineData(400, 400, 10, -10, true)]
     [InlineData(400, 800, 0, 0, true)]
+    [InlineData(400, 800, 0, -100, true)]
     [InlineData(800, 400, 0, 0, true)]
     [InlineData(800, 800, 99.99999999999999, 0, false)]
     [InlineData(800, 800, 100, 0, true)]
@@ -102,8 +76,10 @@ public sealed class PanImagePlacementTests
     [InlineData(400, 400, 0, true)]
     [InlineData(400, 400, 45, true)]
     [InlineData(800, 400, 0, true)]
+    [InlineData(800, 800, 0, false)]
     [InlineData(800, 800, 45, false)]
     [InlineData(800, 800, 135, true)]
+    [InlineData(800, 800, -135, true)]
     public void RequestWhileMovingOverloadsAgree(double imageWidth, double imageHeight, double longitude, bool expected)
     {
         var reference = Viewport(0, 0, 0, 400, 400, 1.25);

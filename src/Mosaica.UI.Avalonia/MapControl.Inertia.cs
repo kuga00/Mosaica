@@ -382,7 +382,8 @@ public sealed partial class MapControl
         }
     }
 
-    internal bool EndPanInertia(bool commit, bool naturalEnd = false, bool handToPress = false, bool handToWheel = false)
+    internal bool EndPanInertia(bool commit, bool naturalEnd = false, bool handToPress = false, bool handToWheel = false,
+        bool allowPanViewportRestore = true)
     {
         EnsureUiThread();
         if (_panInertia is not { } run)
@@ -391,6 +392,7 @@ public sealed partial class MapControl
             return false;
         }
         var canCommit = commit && !run.Ending && !_disposed && run.Adapter.IsInputEnabled;
+        var canRestoreCanceledPan = allowPanViewportRestore && !canCommit && !run.Ending && !_disposed;
         _compositionHandler?.EndPressInertiaBridge(run.Handoff);
         run.Ending = true;
         run.Reservation = null;
@@ -409,9 +411,18 @@ public sealed partial class MapControl
         InertiaRelease? release = null;
         var applied = false;
         var noOp = false;
+        var canceledAtCommittedCamera = canRestoreCanceledPan && run.Adapter.IsInputEnabled
+            && run.Adapter.InputSequenceForTesting == run.Input
+            && ReferenceEquals(run.Adapter.SnapshotForTesting, run.Snapshot)
+            && run.Adapter.HasOutstandingPanBufferSubmission;
         try
         {
             ClearPendingPanCenter();
+            if (canceledAtCommittedCamera)
+            {
+                InvalidatePanBufferGeneration(preserveSingle: true, preserveReleasePresentation: true);
+                HoldVisiblePreviewForPanRelease(run.Snapshot.Camera, holdOrdinaryPreview: CanShowInertiaPreview(run));
+            }
             if (canCommit)
             {
                 _panPreviewVisualCenter = camera.Center;
@@ -448,10 +459,15 @@ public sealed partial class MapControl
                 _panReleaseRequestInProgress = false;
                 _inputInteraction.EndPan();
                 _panInputCenter = null;
-                _panFinalCamera = camera;
+                _panFinalCamera = canceledAtCommittedCamera ? run.Snapshot.Camera : camera;
                 _panFinalFramePending = applied && _panPreviewImage is not null;
                 _panPreviewMovementDisabled = false;
-                if (!applied)
+                var restored = allowPanViewportRestore
+                    && (noOp || canceledAtCommittedCamera && run.Adapter.InputSequenceForTesting == run.Input)
+                    && RestoreCommittedPanViewport(run.Adapter, run.Adapter.InputSequenceForTesting);
+                if (restored)
+                    _panFinalFramePending = _panPreviewImage is not null;
+                else if (!applied)
                 {
                     ClearPanPreview(suppressAcceptedFrame: !noOp, preserveSingle: true);
                     run.Adapter.ClearDrawnMappingForPan();

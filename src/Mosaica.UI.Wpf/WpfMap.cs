@@ -117,6 +117,9 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     }
 
     internal void MoveBitmap(Matrix transform) => _bitmap.RenderTransform = new MatrixTransform(transform);
+    internal void FillBlank(BitmapSource bitmap, Rect bounds, Matrix transform) =>
+        _bitmap.FillBlank(bitmap, bounds, transform);
+    internal void ClearFill() => _bitmap.ClearFill();
     internal void PresentBitmap(BitmapSource bitmap, Matrix transform) => _bitmap.Present(bitmap, transform);
 
     internal void SetAttribution(string text)

@@ -107,7 +107,7 @@ internal static class Program
 
         async Task RunAsync()
         {
-            var style = uri is null ? FixtureTiles.Style(client)
+            var style = uri is null ? FixtureTiles.Style(client, translucent: touchCase == "partial-fill")
                 : await MapStyle.LoadAsync(uri, cancellationToken: cancellation);
             cancellation.ThrowIfCancellationRequested();
             var camera = uri is null ? new MapCamera(new LngLat(22.5, -21.943045533438177), 3)
@@ -126,7 +126,7 @@ internal static class Program
             cancellation.ThrowIfCancellationRequested();
             if (touchCheck is not null)
             {
-                await touchCheck.RunAsync(touchCase!);
+                await touchCheck.RunAsync(touchCase!, tiles);
                 if (!closing) window.Close();
                 return;
             }

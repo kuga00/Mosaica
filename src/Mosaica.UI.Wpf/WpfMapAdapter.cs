@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -22,6 +23,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private bool _panDeferred;
     private RenderRequest? _pending;
     private RenderedMap? _visible;
+    private RenderedMap? _deferredFill;
+    private long? _fillSequence;
     private Task _worker = Task.CompletedTask;
     private (long Generation, long Submission)? _retried;
     private volatile bool _running;
@@ -75,9 +78,16 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void Apply(MapSnapshot snapshot)
     {
-        if (_disposed || _view.IsClosing || !snapshot.IsRunning || snapshot.Content is not { } content) return;
+        if (_disposed || _view.IsClosing || !snapshot.IsRunning) return;
 
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
+        var content = snapshot.Content;
+        if (_deferredFill is { } deferred && (deferred.Range.Visible != viewport || !ReferenceEquals(deferred.Content, content)))
+            _deferredFill = null;
+        if (_fillSequence is not null && _visible is { } basis && !CanKeepFill(basis, content, viewport))
+            ClearFill();
+        if (content is null) return;
+
         // Only the dispatcher changes the session. Retiring branches must wait for capture.
         _panDeferred = _view.IsPanning && !_view.IsTouchSuppressed && CanMoveOnly(viewport, content);
         if (!_acquiring && !_panDeferred) Configure(snapshot, content);
@@ -100,8 +110,15 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     internal void EndPan()
     {
-        if (!_panDeferred || _applied is not { } latest) return;
-        try { Apply(latest); }
+        try
+        {
+            if (_panDeferred && _applied is { } latest) Apply(latest);
+            if (!_view.IsPanning && _deferredFill is { } deferred)
+            {
+                _deferredFill = null;
+                Present(deferred);
+            }
+        }
         catch (Exception error) { _view.ReportFault(error); }
     }
 
@@ -280,7 +297,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         // Unlike FrameAdmissionPolicy, WPF can show a slightly older, overlapping image during movement.
         if (_view.IsClosing || _applied is not { } snapshot || !ReferenceEquals(snapshot.Content, image.Content)
-            || (_visible is { } previous && image.Sequence <= previous.Sequence))
+            || (_visible is { } previous && image.Sequence <= previous.Sequence)
+            || (!image.Complete && image.Sequence <= _fillSequence))
             return;
 
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
@@ -296,13 +314,60 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         if (!image.Complete && _visible is { Complete: true } visible
             && ReferenceEquals(visible.Content, image.Content)
             && OverlapsViewport(visible, viewport))
+        {
+            if (TryFillBlank(image, visible, snapshot, viewport))
+                ReportPresented(snapshot, false, image.Sequence);
             return;
+        }
 
         _visible = image;
+        _deferredFill = null;
+        _fillSequence = null;
         _view.PresentBitmap(image.Bitmap, ImageTransform(image.Range.Draw, viewport));
-        _view.ReportFrame(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
+        ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
+    }
+
+    private bool TryFillBlank(RenderedMap image, RenderedMap visible, MapSnapshot snapshot, ViewportSnapshot viewport)
+    {
+        if (snapshot.Revision != _view.Revision || image.Range.Visible != viewport
+            || !CanKeepFill(visible, image.Content, viewport)
+            || visible.Range.Visible.Camera.Zoom != viewport.Camera.Zoom)
+            return false;
+
+        var old = ImageTransform(visible.Range.Draw, viewport);
+        var covered = new Rect(old.OffsetX, old.OffsetY, visible.Bitmap.Width, visible.Bitmap.Height);
+        var size = viewport.Metrics.LogicalSize;
+        if (covered.Contains(new Rect(0, 0, size.Width, size.Height))) return false;
+
+        if (_view.IsPanning)
+        {
+            // The last partial frame may arrive before release and already have consumed its request.
+            if (_deferredFill is null || image.Sequence > _deferredFill.Sequence) _deferredFill = image;
+            return false;
+        }
+
+        var fill = ImageTransform(image.Range.Draw, viewport);
+        _deferredFill = null;
+        _fillSequence = image.Sequence;
+        _view.FillBlank(image.Bitmap, new Rect(fill.OffsetX - old.OffsetX, fill.OffsetY - old.OffsetY,
+            image.Bitmap.Width, image.Bitmap.Height), old);
+        return true;
+    }
+
+    private static bool CanKeepFill(RenderedMap visible, MapContent? content, ViewportSnapshot viewport) =>
+        ReferenceEquals(visible.Content, content) && visible.Range.Visible.Metrics == viewport.Metrics;
+
+    private void ClearFill()
+    {
+        _fillSequence = null;
+        _view.ClearFill();
+    }
+
+    private void ReportPresented(MapSnapshot snapshot, bool complete, long sequence)
+    {
+        _view.ReportFrame(snapshot, complete, sequence);
         if (!_view.IsClosing)
-            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(snapshot.Revision, (ulong)image.Sequence));
+            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(snapshot.Revision, (ulong)sequence));
     }
 
     private bool IsCurrentComplete(RenderedMap image, ViewportSnapshot viewport) =>
@@ -335,6 +400,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             _submitted = null;
             _panDeferred = false;
             _visible = null;
+            _deferredFill = null;
+            ClearFill();
             _retried = null;
             return _worker;
         }).Task.ConfigureAwait(false);

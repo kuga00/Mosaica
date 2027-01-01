@@ -1,6 +1,8 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Mosaica.Control;
 using Mosaica.Core;
 
@@ -26,7 +28,7 @@ internal sealed class TouchCheck : IDisposable
         map.Faulted += ObserveFault;
     }
 
-    internal async Task RunAsync(string scenario)
+    internal async Task RunAsync(string scenario, FixtureTiles tiles)
     {
         await Settled();
         switch (scenario)
@@ -39,6 +41,7 @@ internal sealed class TouchCheck : IDisposable
             case "reentry-close": await CloseFromFrameNotice(); break;
             case "reentry-touch": await TouchFromMouseCaptureNotice(); break;
             case "capture-close": await CloseWithCapturedFinger(); break;
+            case "partial-fill": await PartialFill(tiles); break;
             case "flick" or "press" or "wheel" or "resize" or "dpi" or "camera" or "close":
                 await Flick(scenario);
                 break;
@@ -47,6 +50,124 @@ internal sealed class TouchCheck : IDisposable
         if (_fault is { } fault) throw new InvalidOperationException("Map faulted", fault);
         Console.WriteLine($"TOUCH PASS {scenario}");
     }
+
+    private async Task PartialFill(FixtureTiles tiles)
+    {
+        const int drag = 192;
+        const int sampleRow = 110;
+        var initial = Program.PresentedBitmap(_map);
+        using var finger = FingerAt(1);
+        var start = new Point(300, 110);
+        var ground = _map.WorldAt(start);
+        tiles.Pause();
+        try
+        {
+            finger.Down(start);
+            var end = new Point(start.X - drag, start.Y);
+            finger.Move(end);
+            await Until(() => GroundMatches(ground, _map.WorldAt(end)) && tiles.Waiting > 0);
+            await Task.Delay(400, _token);
+
+            var moving = CaptureRow();
+            int edge = moving.Length - drag;
+            var exposed = moving[edge..];
+            Require(moving[..edge].Any(pixel => pixel != 0xffffff), "The complete frame was missing during the drag");
+            Require(exposed.All(pixel => pixel == 0xffffff), "The exposed strip was painted during the drag");
+
+            var notices = _frameNotices;
+            finger.Up();
+            await Until(() => !_map.IsPanning && _frameNotices > notices);
+            Require(tiles.Waiting > 0 && _completeRevision != _map.Revision, "The fill reported completion");
+            Require(ReferenceEquals(initial, Program.PresentedBitmap(_map)), "The fill replaced the complete bitmap");
+
+            uint[] filled = [];
+            await Until(() =>
+            {
+                filled = CaptureRow();
+                return filled[edge..].All(pixel => pixel != 0xffffff);
+            });
+            Require(filled[..edge].SequenceEqual(moving[..edge]), "The fill changed the previously covered pixels");
+
+            // Map the sampled screen row back through the centered 2x zoom.
+            var beforeZoom = CaptureRow((sampleRow + (int)_map.ActualHeight / 2) / 2);
+            var bitmap = _map.Children.OfType<MapBitmap>().Single();
+            var camera = _map.Camera;
+            _map.Camera = new MapCamera(camera.Center, camera.Zoom + 1);
+            await Until(() => bitmap.RenderTransform.Value.M11 == 2);
+
+            int center = filled.Length / 2;
+            int zoomedEdge = center + 2 * (edge - center);
+            uint[] zoomed = [];
+            await Until(() =>
+            {
+                zoomed = CaptureRow();
+                return !zoomed[..edge].SequenceEqual(filled[..edge]);
+            });
+            Require(ReferenceEquals(initial, Program.PresentedBitmap(_map)) && _completeRevision != _map.Revision,
+                "Zoom replaced the complete source while tiles were paused");
+            Require(zoomed[zoomedEdge..].All(pixel => pixel != 0xffffff), "Zoom exposed a white strip where the fill was");
+            foreach (int offset in new[] { -16, 16 })
+                Require(zoomed[zoomedEdge + offset] == beforeZoom[edge + offset / 2],
+                    "The complete bitmap and fill did not stay aligned across the zoomed edge");
+
+            tiles.Resume();
+            await Settled();
+            Require(!ReferenceEquals(initial, Program.PresentedBitmap(_map)), "The complete frame did not replace the old bitmap");
+            await Until(() => !CaptureRow()[zoomedEdge..].SequenceEqual(zoomed[zoomedEdge..]));
+        }
+        finally { tiles.Resume(); }
+
+        uint[] CaptureRow(int row = sampleRow)
+        {
+            int width = (int)_map.ActualWidth;
+            var pixels = new uint[width];
+            if (OperatingSystem.IsLinux())
+            {
+                var start = _map.PointToScreen(new Point(0, row));
+                X11ReadRow((int)start.X, (int)start.Y, pixels);
+                return pixels;
+            }
+
+            _map.UpdateLayout();
+            var target = new RenderTargetBitmap(width, (int)_map.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+            target.Render(_map);
+            target.CopyPixels(new Int32Rect(0, row, width, 1), pixels, width * sizeof(uint), 0);
+            for (int i = 0; i < pixels.Length; i++) pixels[i] &= 0xffffff;
+            return pixels;
+        }
+    }
+
+    // RenderTargetBitmap requires the native Windows WPF renderer in LibreWPF preview.74.
+    private static void X11ReadRow(int x, int y, uint[] pixels)
+    {
+        var display = XOpenDisplay(0);
+        Require(display != 0, "Could not open the X11 display");
+        try
+        {
+            var image = XGetImage(display, XDefaultRootWindow(display), x, y, (uint)pixels.Length, 1, nuint.MaxValue, 2);
+            Require(image != 0, "Could not capture the X11 display");
+            try
+            {
+                for (int i = 0; i < pixels.Length; i++) pixels[i] = (uint)XGetPixel(image, i, 0) & 0xffffff;
+            }
+            finally { XDestroyImage(image); }
+        }
+        finally { XCloseDisplay(display); }
+    }
+
+    [DllImport("libX11.so.6")]
+    private static extern nint XOpenDisplay(nint name);
+    [DllImport("libX11.so.6")]
+    private static extern nuint XDefaultRootWindow(nint display);
+    [DllImport("libX11.so.6")]
+    private static extern nint XGetImage(nint display, nuint window, int x, int y, uint width, uint height,
+        nuint planes, int format);
+    [DllImport("libX11.so.6")]
+    private static extern nuint XGetPixel(nint image, int x, int y);
+    [DllImport("libX11.so.6")]
+    private static extern int XDestroyImage(nint image);
+    [DllImport("libX11.so.6")]
+    private static extern int XCloseDisplay(nint display);
 
     private async Task DragPinch()
     {

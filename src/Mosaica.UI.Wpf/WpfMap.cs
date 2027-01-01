@@ -42,7 +42,9 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         Children.Add(_attribution);
         var viewport = new MapViewport(width, height, 1);
         _adapter = new WpfMapAdapter(this, camera, viewport);
+        Children.Insert(1, _adapter.OverlayVisual);
         _model = new MapModel(_adapter, camera, viewport);
+        _model.BindOwnedOverlays(_adapter.PrepareOverlays, static (_, _, _) => []);
         _model.PresentationFaulted += (_, args) => ReportFault(args.Exception);
         _model.SetContent(content.Content);
         SizeChanged += (_, _) => UpdateSize();
@@ -67,6 +69,8 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     internal bool IsClosing => _closing;
     internal bool IsDrawing => _adapter.IsDrawing;
     internal ulong Revision => _model.Snapshot.Revision;
+    internal MapSnapshot Snapshot => _model.Snapshot;
+    internal MapModel Map => _model;
     internal string Attribution => _attribution.Text;
 
     internal static async Task<WpfMap> CreateAsync(MapStyle style, MapCamera camera, double width, double height,
@@ -144,9 +148,13 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
 
     internal async Task<byte[]> RenderHeadlessAsync()
     {
-        var snapshot = _lastComplete;
-        if (snapshot is null || snapshot.Revision != _model.Snapshot.Revision)
+        var snapshot = _model.Snapshot;
+        if (_lastComplete is not { } complete || !WpfMapAdapter.SameMapInputs(complete, snapshot))
             throw new InvalidOperationException("The current map frame is not complete.");
+        // Overlay edits advance the map revision without rebuilding the credits.
+        if (snapshot.Attribution.Revision != snapshot.Revision)
+            snapshot = MapSnapshot.Create(snapshot.Attribution.Revision, snapshot.IsRunning, snapshot.Camera,
+                snapshot.Viewport, snapshot.Content, snapshot.VisibleSourceIds, snapshot.Attribution, snapshot.Overlays);
         await using var renderer = new HeadlessMapRenderer();
         var result = await renderer.RenderAsync(snapshot, new HeadlessRenderOptions(
             HeadlessAttributionOutput.AdjacentManifest, HeadlessFrameReadiness.CompleteVisibleTiles,
@@ -159,6 +167,12 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     {
         var world = new ScreenProjector(MapInputInteraction.SnapshotViewport(_model.Snapshot)).Unproject(ToScreen(point));
         return (world.X, world.Y);
+    }
+
+    internal LngLat LocationAt(Point point)
+    {
+        var (x, y) = WorldAt(point);
+        return WebMercator.Unproject(new WorldXY(x, y));
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)

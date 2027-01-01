@@ -17,6 +17,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private readonly WpfMap _view;
     private readonly Dispatcher _dispatcher;
     private readonly MultiSourceMapSession _session;
+    private readonly WpfOverlayLayer _overlays;
     private MapSnapshot? _applied;
     private MapContent? _configuredContent;
     private Submission? _submitted;
@@ -39,6 +40,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         _view = view;
         _dispatcher = view.Dispatcher;
+        _overlays = new WpfOverlayLayer(view);
         _session = new MultiSourceMapSession(new ViewportSnapshot(
             new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(new SizeD(viewport.Width, viewport.Height), viewport.DeviceScale)),
@@ -57,6 +59,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     public MapWheelStepInput WheelStepInput { get; } = new();
     public MapTouchCameraInput TouchCameraInput { get; } = new();
     internal bool IsDrawing => Volatile.Read(ref _drawing) != 0;
+    internal FrameworkElement OverlayVisual => _overlays.Visual;
+    internal void PrepareOverlays(IReadOnlyList<MapOverlay> overlays) => _overlays.Prepare(overlays);
 
     internal void RequestCamera(MapCamera camera) =>
         CameraRequested?.Invoke(this, new MapCameraRequestedEventArgs(camera, ++_inputSequence));
@@ -72,21 +76,40 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     public async ValueTask ApplyAsync(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
-        await _dispatcher.InvokeAsync(() => Apply(snapshot), DispatcherPriority.Normal, cancellationToken).Task
+        await _dispatcher.InvokeAsync(() => Apply(snapshot, cancellationToken), DispatcherPriority.Normal, cancellationToken).Task
             .ConfigureAwait(false);
     }
 
-    private void Apply(MapSnapshot snapshot)
+    private void Apply(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
         if (_disposed || _view.IsClosing || !snapshot.IsRunning) return;
 
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         var content = snapshot.Content;
+        _overlays.Update(snapshot, viewport, _view.IsPanning, cancellationToken);
+        if (_applied is { } previous && SameMapInputs(previous, snapshot))
+        {
+            _applied = snapshot;
+            return;
+        }
+        ApplyMap(snapshot, viewport, content);
+    }
+
+    internal static bool SameMapInputs(MapSnapshot first, MapSnapshot second) =>
+        first.Camera == second.Camera && first.Viewport == second.Viewport
+        && ReferenceEquals(first.Content, second.Content);
+
+    private void ApplyMap(MapSnapshot snapshot, ViewportSnapshot viewport, MapContent? content)
+    {
         if (_deferredFill is { } deferred && (deferred.Range.Visible != viewport || !ReferenceEquals(deferred.Content, content)))
             _deferredFill = null;
         if (_fillSequence is not null && _visible is { } basis && !CanKeepFill(basis, content, viewport))
             ClearFill();
-        if (content is null) return;
+        if (content is null)
+        {
+            _applied = snapshot;
+            return;
+        }
 
         // Only the dispatcher changes the session. Retiring branches must wait for capture.
         _panDeferred = _view.IsPanning && !_view.IsTouchSuppressed && CanMoveOnly(viewport, content);
@@ -112,7 +135,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         try
         {
-            if (_panDeferred && _applied is { } latest) Apply(latest);
+            if (_applied is { } applied) _overlays.EndPan(applied);
+            if (_panDeferred && _applied is { } latest)
+                ApplyMap(latest, MapInputInteraction.SnapshotViewport(latest), latest.Content);
             if (!_view.IsPanning && _deferredFill is { } deferred)
             {
                 _deferredFill = null;
@@ -153,7 +178,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         // Returning to the same center may not issue a new frame for this revision.
         if (draw.Metrics != viewport.Metrics && _visible is { } visible
             && ReferenceEquals(visible.Content, content) && IsCurrentComplete(visible, viewport))
-            _view.ReportFrame(snapshot, true, visible.Sequence);
+            _view.ReportFrame(CurrentMapSnapshot(snapshot), true, visible.Sequence);
     }
 
     private void OnInvalidated(object? sender, MultiSourceFrameInvalidatedEventArgs args)
@@ -317,7 +342,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             var previousUsable = visible is { Complete: true }
                 && ReferenceEquals(visible.Content, image.Content)
                 && OverlapsViewport(visible, viewport);
-            var canFillBlank = previousUsable && snapshot.Revision == _view.Revision
+            var canFillBlank = previousUsable && SameMapInputs(snapshot, _view.Snapshot)
                 && image.Range.Visible == viewport
                 && PanPreviewPolicy.CanCompositeProgress(visible!.Range.Visible, viewport);
             var isMoving = canFillBlank && _view.IsPanning;
@@ -374,9 +399,15 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void ReportPresented(MapSnapshot snapshot, bool complete, long sequence)
     {
-        _view.ReportFrame(snapshot, complete, sequence);
+        _view.ReportFrame(CurrentMapSnapshot(snapshot), complete, sequence);
         if (!_view.IsClosing)
-            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(snapshot.Revision, (ulong)sequence));
+            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(CurrentMapSnapshot(snapshot).Revision, (ulong)sequence));
+    }
+
+    private MapSnapshot CurrentMapSnapshot(MapSnapshot applied)
+    {
+        var current = _view.Snapshot;
+        return SameMapInputs(applied, current) ? current : applied;
     }
 
     private bool IsCurrentComplete(RenderedMap image, ViewportSnapshot viewport) =>
@@ -412,7 +443,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             _deferredFill = null;
             ClearFill();
             _retried = null;
-            return _worker;
+            return Task.WhenAll(_worker, _overlays.Stop());
         }).Task.ConfigureAwait(false);
         await worker.ConfigureAwait(false);
         _session.Stop();

@@ -28,12 +28,22 @@ internal static class Program
 
         var evidence = args is ["--evidence", var folder] ? folder : null;
         var touchCase = args is ["--touch-check", var scenario] ? scenario : null;
+        var overlayCase = args is ["--overlay-check", var overlay] ? overlay : null;
 #if WINDOWS_PROBE
         if (args is ["--check", ..]) return ScreenCheck.Suite(args);
         using var check = args is ["--case", var path, var test] ? new ScreenCheck(path, test) : null;
         if (check != null) evidence = args[1];
+#else
+        if (args is ["--check"]) return TouchCheck.RunOverlaySuite();
 #endif
-        var uri = args is ["--style", var url] ? new Uri(url) : null;
+        var uri = args switch
+        {
+            ["--style", var url] => new Uri(url),
+            ["--style", var url, "--markers", _] => new Uri(url),
+            _ => null,
+        };
+        var markers = args is ["--style", _, "--markers", var count] ? int.Parse(count) : 0;
+        ArgumentOutOfRangeException.ThrowIfNegative(markers);
         var tiles = new FixtureTiles();
         using var client = new HttpClient(tiles);
         var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -45,8 +55,10 @@ internal static class Program
             Left = 40,
             Top = 40,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            WindowStyle = evidence is null && touchCase is null ? WindowStyle.SingleBorderWindow : WindowStyle.None,
-            ResizeMode = evidence is null && touchCase is null ? ResizeMode.CanResize : ResizeMode.NoResize,
+            WindowStyle = evidence is null && touchCase is null && overlayCase is null
+                ? WindowStyle.SingleBorderWindow : WindowStyle.None,
+            ResizeMode = evidence is null && touchCase is null && overlayCase is null
+                ? ResizeMode.CanResize : ResizeMode.NoResize,
         };
 
         WpfMap? map = null;
@@ -107,7 +119,7 @@ internal static class Program
 
         async Task RunAsync()
         {
-            var style = uri is null ? FixtureTiles.Style(client, translucent: touchCase == "partial-fill")
+            var style = uri is null ? FixtureTiles.Style(client, translucent: touchCase == "partial-fill" || overlayCase == "motion")
                 : await MapStyle.LoadAsync(uri, cancellationToken: cancellation);
             cancellation.ThrowIfCancellationRequested();
             var camera = uri is null ? new MapCamera(new LngLat(22.5, -21.943045533438177), 3)
@@ -118,12 +130,21 @@ internal static class Program
                 Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
             map.Faulted += error => Console.Error.WriteLine(error);
             window.Content = map;
-            using var touchCheck = touchCase is null ? null : new TouchCheck(window, map, cancellation);
+            if (markers > 0)
+                map.Map.ReplaceOverlays(OverlayExamples.Create(markers, map, Width, Height));
+            if (overlayCase == "changes") tiles.Pause();
+            using var touchCheck = touchCase is null && overlayCase is null ? null : new TouchCheck(window, map, cancellation);
 #if WINDOWS_PROBE
             check?.Attach(window, map);
 #endif
             await map.StartAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
+            if (overlayCase is not null)
+            {
+                await touchCheck!.RunOverlayAsync(overlayCase, tiles);
+                if (!closing) window.Close();
+                return;
+            }
             if (touchCheck is not null)
             {
                 await touchCheck.RunAsync(touchCase!, tiles);

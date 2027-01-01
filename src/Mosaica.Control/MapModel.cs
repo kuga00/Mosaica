@@ -556,6 +556,14 @@ public sealed partial class MapModel
 
     private TouchCameraBasis ReadTouchCameraBasisLocked() => new(_generation, _snapshot);
 
+    private bool MatchesTouchBasisLocked(TouchCameraBasis expected) =>
+        expected.Run == _generation
+        && expected.Snapshot is { } snapshot
+        && snapshot.Camera == _snapshot.Camera
+        && snapshot.Viewport == _snapshot.Viewport
+        && ReferenceEquals(snapshot.Content, _snapshot.Content)
+        && snapshot.ZoomRange == _snapshot.ZoomRange;
+
     private TouchCameraBasis? ReadTouchCameraBasis()
     {
         lock (_gate)
@@ -596,7 +604,7 @@ public sealed partial class MapModel
                     SnapshotMutation mutation;
                     if (touch is { } gesture)
                     {
-                        if (gesture.Expected.Run != _generation || !ReferenceEquals(gesture.Expected.Snapshot, _snapshot))
+                        if (!MatchesTouchBasisLocked(gesture.Expected))
                         {
                             touchResult = new(ConditionalCameraOutcome.ConditionNotMet, ReadTouchCameraBasisLocked());
                             mutation = new SnapshotMutation(_snapshot.Revision, false, null);

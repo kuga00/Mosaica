@@ -82,6 +82,49 @@ public sealed class MapModelTests
     }
 
     [Fact]
+    public async Task TouchBasisSurvivesOverlayChanges()
+    {
+        var adapter = new TouchAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(default, 4), new MapViewport(320, 320, 1));
+        await model.StartAsync();
+        var basis = adapter.TouchCameraInput.Read()!.Value;
+        var marker = new MapMarker("marker", default, new MapOverlayColor(0, 0, 255, 255));
+        model.AddOverlay(marker);
+        var response = adapter.TouchCameraInput.Submit(1, new(basis, new(160, 160), new(170, 160), 0))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.Applied, response.Outcome);
+        Assert.Same(model.Snapshot, response.Basis.Snapshot);
+        Assert.Same(marker, Assert.Single(response.Basis.Snapshot.Overlays));
+    }
+
+    [Theory]
+    [InlineData("camera")]
+    [InlineData("viewport")]
+    [InlineData("content")]
+    [InlineData("range")]
+    [InlineData("run")]
+    public async Task TouchBasisRejectsChangedMapInputs(string changed)
+    {
+        var adapter = new TouchAdapter();
+        await using var model = new MapModel(adapter, new MapCamera(default, 4), new MapViewport(320, 320, 1));
+        await model.StartAsync();
+        var basis = adapter.TouchCameraInput.Read()!.Value;
+        switch (changed)
+        {
+            case "camera": model.SetCamera(new MapCamera(new(1, 0), 4)); break;
+            case "viewport": model.SetViewport(new MapViewport(320, 320, 2)); break;
+            case "content": model.SetContent(CreateContent(AttributionPolicy.AllowUnknown).Content); break;
+            case "range": model.SetZoomRange(MapZoomRange.Normalize(1, 10)); break;
+            case "run":
+                await model.StopAsync();
+                await model.StartAsync();
+                break;
+        }
+        var response = adapter.TouchCameraInput.Submit(1, new(basis, new(160, 160), new(170, 160), 0))!.Value;
+        Assert.Equal(ConditionalCameraOutcome.ConditionNotMet, response.Outcome);
+        Assert.Equal(adapter.TouchCameraInput.Read()!.Value, response.Basis);
+    }
+
+    [Fact]
     public async Task TouchMotionKeepsTheLastSentSampleRatherThanTheLastMove()
     {
         var adapter = new TouchAdapter();

@@ -8,7 +8,7 @@ using Mosaica.Core;
 
 namespace Mosaica.UI.Wpf.LibreProbe;
 
-internal sealed class TouchCheck : IDisposable
+internal sealed partial class TouchCheck : IDisposable
 {
     private readonly Window _window;
     private readonly WpfMap _map;
@@ -116,25 +116,25 @@ internal sealed class TouchCheck : IDisposable
             await Until(() => !CaptureRow()[zoomedEdge..].SequenceEqual(zoomed[zoomedEdge..]));
         }
         finally { tiles.Resume(); }
+    }
 
-        uint[] CaptureRow(int row = sampleRow)
+    private uint[] CaptureRow(int row = 110)
+    {
+        int width = (int)_map.ActualWidth;
+        var pixels = new uint[width];
+        if (OperatingSystem.IsLinux())
         {
-            int width = (int)_map.ActualWidth;
-            var pixels = new uint[width];
-            if (OperatingSystem.IsLinux())
-            {
-                var start = _map.PointToScreen(new Point(0, row));
-                X11ReadRow((int)start.X, (int)start.Y, pixels);
-                return pixels;
-            }
-
-            _map.UpdateLayout();
-            var target = new RenderTargetBitmap(width, (int)_map.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-            target.Render(_map);
-            target.CopyPixels(new Int32Rect(0, row, width, 1), pixels, width * sizeof(uint), 0);
-            for (int i = 0; i < pixels.Length; i++) pixels[i] &= 0xffffff;
+            var start = _map.PointToScreen(new Point(0, row));
+            X11ReadRow((int)start.X, (int)start.Y, pixels);
             return pixels;
         }
+
+        _map.UpdateLayout();
+        var target = new RenderTargetBitmap(width, (int)_map.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+        target.Render(_map);
+        target.CopyPixels(new Int32Rect(0, row, width, 1), pixels, width * sizeof(uint), 0);
+        for (int i = 0; i < pixels.Length; i++) pixels[i] &= 0xffffff;
+        return pixels;
     }
 
     // RenderTargetBitmap requires the native Windows WPF renderer in LibreWPF preview.74.

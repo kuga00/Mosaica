@@ -7,7 +7,7 @@ namespace Mosaica.Hosting.Skia;
 // on demand to use the same cap, join, fill rule and clip as the actual draw.
 internal readonly record struct DrawnOverlay(ProjectedOverlay Item, SKRect? Icon, SKRect? Text)
 {
-    internal bool Hits(float x, float y, double tolerance, SKRect clip)
+    internal bool Hits(float x, float y, double tolerance, SKRect clip, SKMatrix? screenTransform = null)
     {
         using var clipPath = new SKPath();
         clipPath.AddRect(clip);
@@ -56,6 +56,8 @@ internal readonly record struct DrawnOverlay(ProjectedOverlay Item, SKRect? Icon
             if (!path.Bounds.IntersectsWith(clip)) return false;
             using var clipped = path.Op(clipPath, SKPathOp.Intersect);
             if (clipped is null || clipped.IsEmpty) return false;
+            // Expand the clipped painted outline in screen space, after scaling the stroke.
+            if (screenTransform is { } transform) clipped.Transform(transform);
             if (clipped.Contains(x, y)) return true;
             if (tolerance == 0) return false;
             using var edge = new SKPaint { Style = SKPaintStyle.Stroke, StrokeWidth = (float)(2 * tolerance),

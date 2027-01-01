@@ -111,6 +111,8 @@ internal sealed record PresentationPacket(
 {
     internal MapLoadDrawTicket? LoadTicket { get; init; }
     internal DisplayedHitTicket? HitTicket { get; init; }
+    internal DisplayedRasterLocation? RasterLocation { get; init; }
+    internal ViewportSnapshot? RasterViewport { get; init; }
     internal bool ShowLabels { get; init; } = true;
     internal bool VisualOnly { get; init; }
     internal ulong? CompleteFrameInput { get; init; }
@@ -265,7 +267,7 @@ internal static class PresentationRenderer
             {
                 if (packet.WheelOverlay is { } wheel && packet.OverlayPlan is { } retainedPlan)
                     SkiaOverlayRenderer.RenderWheelCompositionOverlay(canvas, retainedPlan, overlay.Overlays,
-                        packet.MarkerImages, wheel.ScaleX, wheel.ScaleY, wheel.X, wheel.Y);
+                        drawnOverlays, packet.MarkerImages, wheel.ScaleX, wheel.ScaleY, wheel.X, wheel.Y);
                 else
                     SkiaOverlayRenderer.RenderCompositionOverlay(canvas,
                         packet.OverlayPlan ?? SkiaOverlayRenderer.CreatePlan(overlay), overlay.Overlays,

@@ -25,7 +25,6 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private RenderRequest? _pending;
     private RenderedMap? _visible;
     private ViewportSnapshot? _displayedViewport;
-    private bool _scaledPreview;
     private CancellationToken _presentationToken;
     private RenderedMap? _deferredFill;
     private long? _fillSequence;
@@ -106,7 +105,6 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         {
             _view.InvalidateClicks();
             _displayedViewport = null;
-            _scaledPreview = false;
         }
         _overlays.Update(snapshot, viewport, _view.IsPanning, cancellationToken);
         if (_applied is { } previous && SameMapInputs(previous, snapshot))
@@ -148,7 +146,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         if (_visible is { } visible && ReferenceEquals(visible.Content, content))
         {
             var transform = ImageTransform(visible.Range.Draw, viewport);
-            RecordDisplayedViewport(viewport, transform);
+            _displayedViewport = viewport;
             _view.MoveBitmap(transform);
         }
 
@@ -389,18 +387,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _deferredFill = null;
         _fillSequence = null;
         var transform = ImageTransform(image.Range.Draw, viewport);
-        RecordDisplayedViewport(viewport, transform);
+        _displayedViewport = viewport;
         _view.PresentBitmap(image.Bitmap, transform);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
-    }
-
-    private void RecordDisplayedViewport(ViewportSnapshot viewport, Matrix transform)
-    {
-        // As with Avalonia's wheel preview, entering a scaled presentation retires queued clicks.
-        var scaled = transform.M11 != 1;
-        if (scaled && !_scaledPreview) _view.InvalidateClicks();
-        _scaledPreview = scaled;
-        _displayedViewport = viewport;
     }
 
     private bool TryFillBlank(RenderedMap image, RenderedMap visible, ViewportSnapshot viewport, PanPreviewAction action)
@@ -470,7 +459,6 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         {
             _view.InvalidateClicks();
             _displayedViewport = null;
-            _scaledPreview = false;
             _running = false;
             _session.FrameInvalidated -= OnInvalidated;
             _pending = null;

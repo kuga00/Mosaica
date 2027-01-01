@@ -425,10 +425,14 @@ public sealed partial class MapControl
         // Retain the displayed placement, including its drawing snapshot; only
         // the model can resolve the next wheel anchor/camera.
         // The keep checks above prove this placement for the current wheel.
+        var hitTicket = packet.HitTicket?.CanCapture(packet) == true
+            ? new DisplayedHitTicket(packet.HitTicket.Epoch, false, supportsVisualPlacement: true) : null;
         var retained = packet with
         {
-            Stamp = decision.Stamp, HoldReplacement = null, HoldProvisional = null, HoldProvisionalEligibility = null,
+            Stamp = decision.Stamp, HitTicket = hitTicket ?? packet.HitTicket,
+            HoldReplacement = null, HoldProvisional = null, HoldProvisionalEligibility = null,
         };
+        hitTicket?.Bind(retained);
         _compositionSelection = next;
         _compositionPacket = retained;
         try
@@ -695,6 +699,7 @@ public sealed partial class MapControl
             Viewport = viewport,
             OverlayPlan = overlayPlan,
             HitTicket = hitTicket,
+            RasterLocation = null,
             HoldReplacement = null, HoldProvisional = null, HoldProvisionalEligibility = null,
         };
         hitTicket?.Bind(reframed);
@@ -784,12 +789,17 @@ public sealed partial class MapControl
             && crop.Y + crop.Height <= images.Geometry.Height + 0.5;
         var holdReplacement = inputMatchesRaster && wheelInput == 0 && wheelOverlayBasis is null
             ? HoldReplacementFor(snapshot, position) : null;
+        var scaledHits = transform is not null && (wheelOverlay is not null
+            || snapshot.Overlays.Count == 0 && (wheelInput != 0 || target.Camera.Zoom != source.Camera.Zoom));
         return SendCompositionPacket(images, lifetime, crop, destination, target, snapshot, snapshot.Attribution, position,
             showLabels: transform is null || Math.Abs(target.Camera.Zoom - source.Camera.Zoom) <= 1,
             holdReplacement: holdReplacement,
             transferred: transferred, completeFrameInput: newCandidate && lifetime.Frame.IsComplete
                 ? snapshot.InputOriginSequence : null, loadTicket: newCandidate ? lifetime.LoadTicket : null,
-            supportsHits: inputMatchesRaster, isWheelPreview: wheelInput != 0, wheelOverlay: wheelOverlay,
+            supportsHits: inputMatchesRaster,
+            isWheelPreview: wheelInput != 0, wheelOverlay: wheelOverlay,
+            rasterLocation: scaledHits ? new(source, crop.ToSkia(), destination.ToSkia()) : null,
+            rasterViewport: source,
             // Provisional only with the revocable right its path proved (the
             // ready display or held mapping eligibility); never evidence.
             provisionalEligibility: transform is not null ? provisionalEligibility : null,
@@ -850,7 +860,8 @@ public sealed partial class MapControl
         WheelOverlayTransform? wheelOverlay = null, PresentationPacket? wheelOverlayBasis = null,
         bool reuseCurrentWheelPreview = false, PresentationHoldReplacement? holdReplacement = null,
         PanPreviewDisplayEligibility? provisionalEligibility = null, bool holdProvisionalStaysInGeneration = false,
-        PresentationHoldTarget? continuingInertiaWheelHold = null)
+        PresentationHoldTarget? continuingInertiaWheelHold = null, DisplayedRasterLocation? rasterLocation = null,
+        ViewportSnapshot? rasterViewport = null)
     {
         var holdProvisional = provisionalEligibility is not null ? _compositionHold?.Generation : null;
         if (holdProvisional is null) provisionalEligibility = null;
@@ -858,7 +869,8 @@ public sealed partial class MapControl
         if (_compositionRegistry is null || _compositionSelection is null) { images.Dispose(); return false; }
         var previous = _compositionPacket;
         var hitTicket = _compositionHandler is { } handler
-            ? new DisplayedHitTicket(handler.HitEpoch, supportsHits && _styleEntryModel is not null)
+            ? new DisplayedHitTicket(handler.HitEpoch, supportsHits && _styleEntryModel is not null,
+                supportsVisualPlacement: rasterLocation is not null && _styleEntryModel is not null)
             : null;
         var sameResource = ReferenceEquals(resourceIdentity, _compositionResourceIdentity)
             && previous is not null && !previous.Images.IsClosed;
@@ -882,8 +894,7 @@ public sealed partial class MapControl
                 && previous.HoldProvisionalStaysInGeneration == holdProvisionalStaysInGeneration;
             if (samePlacement && previous!.IsWheelPreview == isWheelPreview) return true;
             // A retained resend of the very same wheel image must not replace
-            // the packet that qualifies the worker or drop its draw-time
-            // click invalidation. Do not reuse it for a new accepted frame.
+            // the packet that qualifies the worker. Do not reuse it for a new accepted frame.
             if (samePlacement && reuseCurrentWheelPreview && !isWheelPreview && !visualOnly
                 && transferred is null && loadTicket is null && completeFrameInput is null
                 && wheelOverlay is null && wheelOverlayBasis is null && overlay is { Overlays.Count: 0 }
@@ -905,6 +916,7 @@ public sealed partial class MapControl
                 CompleteFrameInput = completeFrameInput,
                 InertiaBackground = inertiaBackground, InertiaSceneCoverage = inertiaSceneCoverage, LoadTicket = loadTicket,
                 HitTicket = hitTicket, IsWheelPreview = isWheelPreview, WheelOverlay = wheelOverlay,
+                RasterLocation = rasterLocation, RasterViewport = rasterViewport,
                 HoldReplacement = holdReplacement, HoldProvisional = holdProvisional,
                 HoldProvisionalEligibility = provisionalEligibility,
                 HoldProvisionalStaysInGeneration = holdProvisionalStaysInGeneration,

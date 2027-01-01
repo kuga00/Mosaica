@@ -109,10 +109,10 @@ internal static class SkiaOverlayRenderer
         => RenderCompositionOverlayCore(canvas, plan, capturedOverlays, drawn, preparedImages, 1, 1, 0, 0);
 
     internal static void RenderWheelCompositionOverlay(SKCanvas canvas, ProjectedOverlayPlan plan,
-        IReadOnlyList<MapOverlay> capturedOverlays,
+        IReadOnlyList<MapOverlay> capturedOverlays, List<DrawnOverlay>? drawn,
         IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? preparedImages,
         float scaleX, float scaleY, float x, float y)
-        => RenderCompositionOverlayCore(canvas, plan, capturedOverlays, null, preparedImages, scaleX, scaleY, x, y);
+        => RenderCompositionOverlayCore(canvas, plan, capturedOverlays, drawn, preparedImages, scaleX, scaleY, x, y);
 
     private static void RenderCompositionOverlayCore(SKCanvas canvas, ProjectedOverlayPlan plan,
         IReadOnlyList<MapOverlay> capturedOverlays, List<DrawnOverlay>? drawn,

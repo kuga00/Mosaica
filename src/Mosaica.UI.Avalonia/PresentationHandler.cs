@@ -349,8 +349,6 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     private bool _touchDrawEnded;
     private readonly object _hitGate = new();
     private long _hitEpoch;
-    private long _clickDeliveryEpoch;
-    private bool _wheelVisuallyDrawn;
     private volatile PresentationPacket? _wheelOverlayBasis;
     private PresentationStamp? _lastHitDraw;
     private DisplayedMapHitEvidence? _hitEvidence;
@@ -407,7 +405,6 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     internal Action<long>? OnHoldReleased { get; set; }
 
     internal long HitEpoch { get { lock (_hitGate) return _hitEpoch; } }
-    internal long ClickDeliveryEpoch { get { lock (_hitGate) return _clickDeliveryEpoch; } }
     internal PresentationPacket? WheelOverlayBasis
     {
         get
@@ -425,7 +422,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             _hitEpoch = checked(_hitEpoch + 1);
             _hitEvidence = keepDisplayed && _hitEvidence is { } previous ? previous with { Epoch = _hitEpoch } : null;
             _lastHitDraw = null;
-            if (!keepDisplayed) { _wheelOverlayBasis = null; _wheelVisuallyDrawn = false; }
+            if (!keepDisplayed) _wheelOverlayBasis = null;
         }
     }
 
@@ -437,29 +434,20 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             if (epoch != _hitEpoch || (stamp is { } value && _lastHitDraw is { } latest && value.Revision < latest.Revision))
                 return;
             if (stamp is not null) _lastHitDraw = stamp;
-            if (drawnPacket?.IsWheelPreview == true)
+            if (evidence is not null && drawnPacket is { IsWheelPreview: false, WheelOverlay: null, VisualOnly: false }
+                && ReferenceEquals(drawnPacket, _selected)
+                && drawnPacket.Overlay is { Overlays.Count: > 0 } && drawnPacket.OverlayPlan is not null)
             {
-                if (!_wheelVisuallyDrawn) _clickDeliveryEpoch = checked(_clickDeliveryEpoch + 1);
-                _wheelVisuallyDrawn = true;
-            }
-            else if (evidence is not null && drawnPacket is not null)
-            {
-                if (ReferenceEquals(drawnPacket, _selected)
-                    && drawnPacket.Overlay is { Overlays.Count: > 0 } && drawnPacket.OverlayPlan is not null)
-                {
-                    Interlocked.Exchange(ref _wheelOverlayBasis, drawnPacket);
-                    // Selection may have advanced between the check and store.
-                    // Recheck after publishing so a late draw cannot re-root it.
-                    DropIncompatibleWheelBasis(_selected);
-                }
-                _wheelVisuallyDrawn = false;
+                Interlocked.Exchange(ref _wheelOverlayBasis, drawnPacket);
+                // Selection may have advanced between the check and store.
+                DropIncompatibleWheelBasis(_selected);
             }
             // A dirty redraw of the same immutable packet does not erase
             // already drawn pixels outside the new clip.
             if (_hitEvidence is { } previous && previous.Epoch == epoch && previous.Stamp == stamp
                 && (retainSamePacket || (evidence is not null && previous.Clip.Contains(evidence.Clip))))
                 return;
-            _hitEvidence = evidence is null ? null : evidence with { DeliveryEpoch = _clickDeliveryEpoch };
+            _hitEvidence = evidence;
         }
     }
 
@@ -841,7 +829,6 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         {
             _hitEvidence = null;
             _wheelOverlayBasis = null;
-            _wheelVisuallyDrawn = false;
         }
     }
 
@@ -1170,7 +1157,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         var epoch = packet?.HitTicket?.Epoch ?? HitEpoch;
         var logicalSize = packet?.Position.LogicalSize ?? default;
         var hitClip = SKRect.Create(0, 0, (float)logicalSize.Width, (float)logicalSize.Height);
-        var capture = packet is not null && packet.HitTicket?.Supports(packet) == true && epoch == HitEpoch;
+        var capture = packet is not null && packet.HitTicket?.CanCapture(packet) == true && epoch == HitEpoch;
         var retainSamePacket = false;
         if (capture)
         {
@@ -1253,6 +1240,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         if (qualified && replacedMap) ReleaseHold(hold!);
         RecordHitDraw(epoch, packet.Stamp, capture
             ? known ?? new DisplayedMapHitEvidence(epoch, packet.Stamp, packet.Viewport, hitClip, drawnOverlays!.AsReadOnly())
+                { OverlayTransform = packet.WheelOverlay, RasterLocation = packet.RasterLocation }
             : null, retainSamePacket, drawnPacket: packet);
         if (drewMap && pressHold!.ReplacedAfterDraw(packet, wholeViewport))
             Interlocked.CompareExchange(ref _pressHold, null, pressHold);

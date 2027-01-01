@@ -12,12 +12,15 @@ internal static class MapHitGeometry
         WebMercator.Unproject(new ScreenProjector(viewport).Unproject(new ScreenPoint(x, y)));
 
     internal static IReadOnlyList<MapOverlay> HitTest(IReadOnlyList<DrawnOverlay> drawn, SKRect clip,
-        double x, double y, double tolerance)
+        double x, double y, double tolerance) =>
+        Contains(clip, x, y) ? HitDrawn(drawn, clip, x, y, tolerance) : Array.Empty<MapOverlay>();
+
+    private static IReadOnlyList<MapOverlay> HitDrawn(IReadOnlyList<DrawnOverlay> drawn, SKRect clip,
+        double x, double y, double tolerance, SKMatrix? transform = null)
     {
-        if (!Contains(clip, x, y)) return Array.Empty<MapOverlay>();
         var hits = new List<MapOverlay>();
         for (int i = drawn.Count - 1; i >= 0; i--)
-            if (drawn[i].Hits((float)x, (float)y, tolerance, clip)) hits.Add(drawn[i].Item.Source);
+            if (drawn[i].Hits((float)x, (float)y, tolerance, clip, transform)) hits.Add(drawn[i].Item.Source);
         return hits.Count == 0 ? Array.Empty<MapOverlay>() : hits.AsReadOnly();
     }
 
@@ -34,5 +37,14 @@ internal static class MapHitGeometry
         imageClip.Intersect(visible);
 
         return HitTest(drawn, imageClip, (x - offsetX) / scale, (y - offsetY) / scale, tolerance / scale);
+    }
+
+    internal static IReadOnlyList<MapOverlay> HitTestTransformed(IReadOnlyList<DrawnOverlay> drawn, SKRect screenClip,
+        float scaleX, float scaleY, float offsetX, float offsetY, double x, double y, double tolerance)
+    {
+        if (!Contains(screenClip, x, y)) return Array.Empty<MapOverlay>();
+        var transform = SKMatrix.CreateScaleTranslation(scaleX, scaleY, offsetX, offsetY);
+        if (!transform.TryInvert(out var inverse)) return Array.Empty<MapOverlay>();
+        return HitDrawn(drawn, inverse.MapRect(screenClip), x, y, tolerance, transform);
     }
 }

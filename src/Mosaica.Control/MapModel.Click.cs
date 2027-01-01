@@ -6,9 +6,9 @@ public sealed class MapClickedEventArgs : EventArgs
     internal MapClickedEventArgs(Mosaica.Core.LngLat location, IReadOnlyList<MapOverlay> overlays)
         => (Location, Overlays) = (location, overlays);
 
-    /// <summary>Geographic coordinates of the click or tap.</summary>
+    /// <summary>Geographic coordinates on the map displayed at the time of the press.</summary>
     public Mosaica.Core.LngLat Location { get; }
-    /// <summary>Overlays hit at the location, topmost first.</summary>
+    /// <summary>Overlays hit at the pressed position on the displayed map, topmost first.</summary>
     public IReadOnlyList<MapOverlay> Overlays { get; }
 }
 

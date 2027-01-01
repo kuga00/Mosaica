@@ -12,7 +12,8 @@ public sealed partial class MapControl
     private ClickPress? _touchClickPress;
     private ViewportMetrics? _hitViewport;
     private TopLevel? _hitTopLevel;
-    private sealed record ClickPress(IPointer Pointer, Point Point, PresentationHandler Handler, DisplayedMapHitEvidence Evidence);
+    private sealed record ClickPress(IPointer Pointer, Point Point, PresentationHandler Handler,
+        DisplayedMapHitEvidence Evidence, MapContent? Content);
 
     private IReadOnlyList<MapOverlay> HitTestDisplayedOverlays(double x, double y, double tolerance)
     {
@@ -29,9 +30,9 @@ public sealed partial class MapControl
     }
 
     private ClickPress? BeginMapClick(IPointer pointer, Point point)
-        => _styleEntryModel is not null && _compositionHandler is { } handler
+        => _styleEntryModel is { } model && _compositionHandler is { } handler
             && ReadHitEvidence() is { } evidence && evidence.Contains(point.X, point.Y)
-            ? new(pointer, point, handler, evidence) : null;
+            ? new(pointer, point, handler, evidence, model.Snapshot.Content) : null;
 
     private void FinishMapClick(ClickPress press, double tolerance)
     {
@@ -42,7 +43,7 @@ public sealed partial class MapControl
         PostNotification(() => model.PublishClick(args, IsCurrent, error => _notificationSubscriberFault ??= error));
 
         bool IsCurrent() => !_disposed && ReferenceEquals(press.Handler, _compositionHandler)
-            && press.Evidence.DeliveryEpoch == press.Handler.ClickDeliveryEpoch
+            && ReferenceEquals(press.Content, model.Snapshot.Content)
             && (press.Evidence.Epoch == press.Handler.HitEpoch || press.Handler.HitEvidence?.Stamp == press.Evidence.Stamp);
     }
 

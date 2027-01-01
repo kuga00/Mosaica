@@ -26,7 +26,7 @@ public sealed class MapOverlayClickTests
 
     [Trait("Category", "E2E")]
     [Fact]
-    public Task TouchPreviewWithMarkerClearsPreviouslyDrawnHitEvidence() =>
+    public Task TouchPreviewWithSeparateMarkerPublishesDrawnHitEvidence() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var map = new MapControl { Zoom = 2 };
@@ -51,8 +51,9 @@ public sealed class MapOverlayClickTests
                 foreach (var message in messages) handler.Apply(message);
                 using var surface = SKSurface.Create(new SKImageInfo(400, 300));
                 Assert.True(handler.Render(surface.Canvas));
-                Assert.Null(handler.HitEvidence);
-                Assert.Empty(Ids(model, moved.X, moved.Y));
+                Assert.NotNull(handler.HitEvidence);
+                Assert.Equal(new[] { "pin" }, Ids(model, moved.X, moved.Y));
+                Assert.Empty(Ids(model));
                 Release(map, window, finger, moved);
             }
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
@@ -101,14 +102,14 @@ public sealed class MapOverlayClickTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task WheelPreviewOnlyCancelsQueuedClickAfterDraw(bool drawPreview) =>
+    public Task WheelPreviewPreservesQueuedClickBeforeAndAfterDraw(bool drawPreview) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var map = new MapControl();
             var window = WindowFor(map);
             var model = map.Map;
-            var clicks = 0;
-            model.Clicked += (_, _) => clicks++;
+            var clicks = new List<MapClickedEventArgs>();
+            model.Clicked += (_, args) => clicks.Add(args);
             try
             {
                 model.AddOverlay(Pin("pin"));
@@ -136,12 +137,15 @@ public sealed class MapOverlayClickTests
                 var pointer = new Pointer(103, PointerType.Mouse, true);
                 Press(map, window, pointer, Center);
                 Release(map, window, pointer, Center);
-                Assert.Equal(0, clicks);
+                Assert.Empty(clicks);
+                var pressed = handler.HitEvidence!;
                 Assert.True(handler.Apply(new PresentationMessage(preview.Stamp, preview)));
                 using var surface = SKSurface.Create(new SKImageInfo(400, 300));
                 if (drawPreview) Assert.True(handler.Render(surface.Canvas));
                 Dispatcher.UIThread.RunJobs();
-                Assert.Equal(drawPreview ? 0 : 1, clicks);
+                var click = Assert.Single(clicks);
+                Assert.Equal(pressed.Location(Center.X, Center.Y), click.Location);
+                Assert.Same(pressed.Drawn.Single().Item.Source, Assert.Single(click.Overlays));
                 if (!drawPreview) return;
                 Assert.Equal(epoch, handler.HitEpoch);
                 Assert.True(handler.Apply(new PresentationMessage(next.Stamp, next)));
@@ -150,7 +154,7 @@ public sealed class MapOverlayClickTests
                 Press(map, window, pointer, Center);
                 Release(map, window, pointer, Center);
                 Dispatcher.UIThread.RunJobs();
-                Assert.Equal(1, clicks);
+                Assert.Equal(2, clicks.Count);
             }
             finally { window.Close(); await map.DisposeAsync(); }
         });
@@ -159,7 +163,7 @@ public sealed class MapOverlayClickTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task ActualZeroOverlayWheelPreviewCancelsQueuedClickOnlyAfterDraw(bool drawPreview) =>
+    public Task ActualZeroOverlayWheelPreviewPreservesQueuedClickAndReportsLocation(bool drawPreview) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             var map = new MapControl { Zoom = 14.75 };
@@ -182,8 +186,11 @@ public sealed class MapOverlayClickTests
                 adapter.AllowFrameCandidateAcquisitionForTesting = static () => false;
                 map.PresentationMessageSinkForTesting = messages.Add;
                 Assert.True(map.ApplyWheelForTesting(1, Center));
-                await Pump(window, () => messages.Any(m => m.Packet is { IsWheelPreview: true }));
-                var preview = Assert.Single(messages, m => m.Packet is { IsWheelPreview: true });
+                // The early send and the retained resend can race to place the same raster.
+                await Pump(window, () => messages.Any(IsScaledPlacement));
+                var preview = messages.First(IsScaledPlacement);
+                bool IsScaledPlacement(PresentationMessage message) => message.Packet is { } candidate
+                    && ReferenceEquals(candidate.Images, oldPacket.Images) && candidate.Destination != oldPacket.Destination;
                 Assert.Empty(preview.Packet!.Overlay!.Overlays);
                 Assert.Null(preview.Packet.WheelOverlay);
                 Assert.Same(old, handler.HitEvidence);
@@ -199,21 +206,35 @@ public sealed class MapOverlayClickTests
                 using var surface = SKSurface.Create(new SKImageInfo(400, 300))!;
                 if (drawPreview) Assert.True(handler.Render(surface.Canvas));
                 Dispatcher.UIThread.RunJobs();
-                if (!drawPreview)
-                {
-                    var click = Assert.Single(clicks);
-                    Assert.Empty(click.Overlays);
-                    Assert.Equal(old.Location(point.X, point.Y), click.Location);
-                    return;
-                }
-                Assert.Empty(clicks);
+                var queued = Assert.Single(clicks);
+                Assert.Empty(queued.Overlays);
+                Assert.Equal(old.Location(point.X, point.Y), queued.Location);
+                if (!drawPreview) return;
+
+                var packet = preview.Packet;
+                var displayed = Assert.IsType<DisplayedMapHitEvidence>(handler.HitEvidence);
+                Assert.Equal(packet.Stamp, displayed.Stamp);
+                var src = packet.Source.ToSkia();
+                var dst = packet.Destination.ToSkia();
+                var imageX = src.Left + (point.X - dst.Left) * src.Width / dst.Width;
+                var imageY = src.Top + (point.Y - dst.Top) * src.Height / dst.Height;
+                var expected = old.Location(
+                    (imageX - oldPacket.Source.X) * oldPacket.Destination.Width / oldPacket.Source.Width,
+                    (imageY - oldPacket.Source.Y) * oldPacket.Destination.Height / oldPacket.Source.Height);
+                Press(map, window, pointer, point);
+                Release(map, window, pointer, point);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal(2, clicks.Count);
+                Assert.Empty(clicks[1].Overlays);
+                Assert.Equal(expected.Longitude, clicks[1].Location.Longitude, 12);
+                Assert.Equal(expected.Latitude, clicks[1].Location.Latitude, 12);
 
                 adapter.AllowFrameCandidateAcquisitionForTesting = null;
                 map.RequestAdapterInvalidate();
                 var previewIndex = messages.IndexOf(preview);
                 int formalIndex = -1;
                 await Pump(window, () => (formalIndex = messages.FindIndex(previewIndex + 1, m =>
-                    m.Packet is { IsWheelPreview: false, HitTicket: { } ticket } packet
+                    m.Packet is { IsWheelPreview: false, RasterLocation: null, HitTicket: { } ticket } packet
                     && packet.Position.Zoom == model.Snapshot.Camera.Zoom
                     && ticket.Epoch == handler.HitEpoch && ticket.Supports(packet))) >= 0);
                 // Draw that packet before delivering any later messages, as the
@@ -229,11 +250,204 @@ public sealed class MapOverlayClickTests
                 Press(map, window, pointer, point);
                 Release(map, window, pointer, point);
                 Dispatcher.UIThread.RunJobs();
-                var next = Assert.Single(clicks);
+                Assert.Equal(3, clicks.Count);
+                var next = clicks[2];
                 Assert.Empty(next.Overlays);
                 Assert.Equal(location, next.Location);
             }
             finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task WheelAndDoubleClickHitTheActuallyDrawnScaledMarker(bool doubleClick) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 4 };
+            var window = WindowFor(map);
+            var model = map.Map;
+            var messages = new List<PresentationMessage>();
+            var clicks = new List<MapClickedEventArgs>();
+            model.Clicked += (_, args) => clicks.Add(args);
+            var marker = new MapMarker("pin", default, Fill, 16);
+            var anchor = new Point(82, 71);
+            try
+            {
+                model.AddOverlay(marker);
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => Ids(model).SequenceEqual(["pin"])
+                    && map.AdapterFrameLifetimeForTesting?.HasReadyImages == true);
+                var handler = map.CompositionHandlerForTesting!;
+                var old = handler.HitEvidence!;
+                var basis = map.CompositionPacketForTesting!;
+                map.StyleEntryAdapterForTesting!.AllowFrameCandidateAcquisitionForTesting = static () => false;
+                map.PresentationMessageSinkForTesting = messages.Add;
+                if (doubleClick)
+                {
+                    var mouse = new Pointer(107, PointerType.Mouse, true);
+                    Press(map, window, mouse, anchor, clickCount: 2);
+                    Release(map, window, mouse, anchor);
+                }
+                else Assert.True(map.ApplyWheelForTesting(1, anchor));
+                await Pump(window, () => messages.Any(m => m.Packet?.WheelOverlay is not null));
+                var preview = messages.First(m => m.Packet?.WheelOverlay is not null);
+                var packet = preview.Packet!;
+                var scale = packet.WheelOverlay!.Value;
+                var moved = new Point(Center.X * scale.ScaleX + scale.X, Center.Y * scale.ScaleY + scale.Y);
+                Assert.InRange(moved.X, 0, 399);
+                Assert.InRange(moved.Y, 0, 299);
+                foreach (var message in messages.Take(messages.IndexOf(preview) + 1)) handler.Apply(message);
+                Assert.Same(old, handler.HitEvidence);
+                Assert.Same(marker, Assert.Single(model.HitTest(Center.X, Center.Y)));
+                Assert.Empty(model.HitTest(moved.X, moved.Y));
+
+                using var surface = SKSurface.Create(new SKImageInfo(400, 300))!;
+                Assert.True(handler.Render(surface.Canvas));
+                var pixel = surface.PeekPixels().GetPixelColor((int)moved.X, (int)moved.Y);
+                Assert.Equal(new SKColor(244, 222, 30), pixel);
+                Assert.Same(marker, Assert.Single(model.HitTest(moved.X, moved.Y)));
+                Assert.Empty(model.HitTest(Center.X, Center.Y));
+                var edge = moved.X + 8 * scale.ScaleX;
+                Assert.Same(marker, Assert.Single(model.HitTest(edge + 3.5, moved.Y, 4)));
+                Assert.Empty(model.HitTest(edge + 4.5, moved.Y, 4));
+
+                var mousePoint = new Point(edge + 3.5, moved.Y);
+                var pointer = new Pointer(108, PointerType.Mouse, true);
+                Press(map, window, pointer, mousePoint);
+                Release(map, window, pointer, mousePoint);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Same(marker, Assert.Single(Assert.Single(clicks).Overlays));
+                var src = packet.Source.ToSkia();
+                var dst = packet.Destination.ToSkia();
+                var imageX = src.Left + (mousePoint.X - dst.Left) * src.Width / dst.Width;
+                var imageY = src.Top + (mousePoint.Y - dst.Top) * src.Height / dst.Height;
+                var expected = old.Location(
+                    (imageX - basis.Source.X) * basis.Destination.Width / basis.Source.Width,
+                    (imageY - basis.Source.Y) * basis.Destination.Height / basis.Source.Height);
+                Assert.Equal(expected.Longitude, clicks[0].Location.Longitude, 10);
+                Assert.Equal(expected.Latitude, clicks[0].Location.Latitude, 10);
+
+                var touchPoint = new Point(edge + 11.5, moved.Y);
+                var finger = new Pointer(109, PointerType.Touch, true);
+                Press(map, window, finger, touchPoint);
+                Release(map, window, finger, touchPoint);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal(2, clicks.Count);
+                Assert.Same(marker, Assert.Single(clicks[1].Overlays));
+                var outside = new Point(moved.X, moved.Y + 8 * scale.ScaleY + 12.5);
+                Press(map, window, finger, outside);
+                Release(map, window, finger, outside);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal(3, clicks.Count);
+                Assert.Empty(clicks[2].Overlays);
+            }
+            finally { map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task LateWheelPreviewCannotReplaceNewerDrawnHitEvidence() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = WindowFor(map);
+            var originalHook = PresentationRenderer.AfterMapForTesting;
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            Task<bool>? draw = null;
+            try
+            {
+                map.Map.AddOverlay(Pin("pin"));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => Ids(map.Map).SequenceEqual(["pin"]));
+                var handler = map.CompositionHandlerForTesting!;
+                var basis = handler.WheelOverlayBasis!;
+                map.PresentationMessageSinkForTesting = _ => { };
+                var ticket = new DisplayedHitTicket(handler.HitEpoch, true);
+                var scaled = basis with
+                {
+                    Stamp = basis.Stamp with { Revision = basis.Stamp.Revision + 1 },
+                    HitTicket = ticket,
+                    IsWheelPreview = true,
+                    WheelOverlay = new(1, 1.5f, 1.5f, -60, -45),
+                };
+                ticket.Bind(scaled);
+                Assert.True(handler.Apply(new PresentationMessage(scaled.Stamp, scaled)));
+                var drawThread = 0;
+                PresentationRenderer.AfterMapForTesting = () =>
+                {
+                    if (Environment.CurrentManagedThreadId != Volatile.Read(ref drawThread)) return;
+                    entered.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                };
+                draw = Task.Run(() =>
+                {
+                    Volatile.Write(ref drawThread, Environment.CurrentManagedThreadId);
+                    using var surface = SKSurface.Create(new SKImageInfo(400, 300));
+                    return handler.Render(surface.Canvas);
+                });
+                await Pump(window, () => entered.IsSet);
+
+                var nextTicket = new DisplayedHitTicket(handler.HitEpoch, true);
+                var normal = basis with
+                {
+                    Stamp = scaled.Stamp with { Revision = scaled.Stamp.Revision + 1 },
+                    HitTicket = nextTicket,
+                };
+                nextTicket.Bind(normal);
+                Assert.True(handler.Apply(new PresentationMessage(normal.Stamp, normal)));
+                using var current = SKSurface.Create(new SKImageInfo(400, 300));
+                Assert.True(handler.Render(current.Canvas));
+                Assert.Equal(normal.Stamp, handler.HitEvidence?.Stamp);
+                release.Set();
+                Assert.True(await draw);
+                Assert.Equal(normal.Stamp, handler.HitEvidence?.Stamp);
+            }
+            finally
+            {
+                release.Set();
+                if (draw is not null) await draw;
+                PresentationRenderer.AfterMapForTesting = originalHook;
+                map.PresentationMessageSinkForTesting = null;
+                window.Close();
+                await map.DisposeAsync();
+            }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ResizeOrStyleChangeDropsQueuedClick(bool changeStyle) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = WindowFor(map);
+            await using var replacement = changeStyle
+                ? await MapStyle.Parse(Background.Replace("#123456", "#abcdef")).BuildContentAsync(default)
+                : null;
+            var clicks = new List<MapClickedEventArgs>();
+            map.Map.Clicked += (_, args) => clicks.Add(args);
+            try
+            {
+                map.Map.AddOverlay(Pin("pin"));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => Ids(map.Map).SequenceEqual(["pin"]));
+                var pointer = new Pointer(110, PointerType.Mouse, true);
+                Press(map, window, pointer, Center);
+                Release(map, window, pointer, Center);
+                Assert.Empty(clicks);
+                if (replacement is not null) map.Map.SetContent(replacement.Content);
+                else map.Arrange(new Rect(0, 0, 380, 300));
+                Dispatcher.UIThread.RunJobs();
+                Assert.Empty(clicks);
+            }
+            finally { window.Close(); await map.DisposeAsync(); }
         });
 
     [Trait("Category", "E2E")]
@@ -424,7 +638,7 @@ public sealed class MapOverlayClickTests
                         .SelectMany(px => Enumerable.Range((int)((y - 16) * dpi), (int)(32 * dpi))
                             .Select(py => pixels.GetPixel(px, py))),
                         color => color.Red > 160 && color.Green < 85 && color.Blue < 85);
-                    Assert.Empty(Ids(model, x, y));
+                    Assert.Equal(overlays ? new[] { "pin" } : Array.Empty<string>(), Ids(model, x, y));
                     previous = preview;
                 }
                 if (overlays && fractionalDpi)

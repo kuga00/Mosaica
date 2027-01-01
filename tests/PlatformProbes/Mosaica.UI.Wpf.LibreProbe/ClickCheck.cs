@@ -43,6 +43,8 @@ internal sealed partial class TouchCheck
                 case "touch-double": await DoubleTapClicks(); break;
                 case "notify": await ClickNotifications(); break;
                 case "resize": await ResizeDropsClick(); break;
+                case "zoom-queue": await ZoomKeepsQueuedClick(); break;
+                case "style": await StyleDropsClick(); break;
                 default: throw new ArgumentException($"Unknown click check: {scenario}", nameof(scenario));
             }
             if (_fault is { } fault) throw new InvalidOperationException("Map faulted", fault);
@@ -309,6 +311,57 @@ internal sealed partial class TouchCheck
         Require(disposing is not null && later == 1, "Closing did not stop callbacks for the click");
         await disposing!;
     }
+
+    private async Task ZoomKeepsQueuedClick()
+    {
+        var point = new Point(240, OverlayRow);
+        var marker = MarkerAt(240, Blue);
+        _map.Map.AddOverlay(marker);
+        await Until(() => CaptureRow()[240] == BluePixel);
+        var location = _map.LocationAt(point);
+        var bitmap = Program.PresentedBitmap(_map);
+        var adapter = (WpfMapAdapter)OverlayAdapter();
+        var camera = _map.Camera;
+        var apply = _map.Dispatcher.InvokeAsync(() =>
+        {
+            _map.Camera = new MapCamera(camera.Center, camera.Zoom + 1);
+            ApplyClickSnapshot(adapter);
+            Require(_map.Children.OfType<MapBitmap>().Single().RenderTransform.Value.M11 == 2
+                && ReferenceEquals(Program.PresentedBitmap(_map), bitmap), "The retained map had not scaled");
+            Require(_clicks.Count == 0, "The click was delivered before the preview");
+        }, DispatcherPriority.Send);
+        using var finger = FingerAt(1);
+        Tap(finger, point);
+        await apply.Task;
+        await DrainClicks();
+        var click = _clicks.Single();
+        Require(ReferenceEquals(click.Overlays.Single(), marker) && click.Location == location,
+            "The scaled preview did not preserve the pressed marker and location");
+    }
+
+    private async Task StyleDropsClick()
+    {
+        var point = new Point(240, OverlayRow);
+        _map.Map.AddOverlay(MarkerAt(240, Blue));
+        await Until(() => CaptureRow()[240] == BluePixel);
+        var adapter = (WpfMapAdapter)OverlayAdapter();
+        var apply = _map.Dispatcher.InvokeAsync(() =>
+        {
+            typeof(MapModel).GetMethod("SetContent", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(_map.Map, [null]);
+            ApplyClickSnapshot(adapter);
+        }, DispatcherPriority.Send);
+        using var finger = FingerAt(1);
+        Tap(finger, point);
+        await apply.Task;
+        await DrainClicks();
+        Require(_clicks.Count == 0, "A style change delivered the queued click");
+    }
+
+    // Apply on the dispatcher before the queued notification can run.
+    private void ApplyClickSnapshot(WpfMapAdapter adapter) =>
+        typeof(WpfMapAdapter).GetMethod("Apply", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(adapter, [_map.Snapshot, _token]);
 
     private async Task ResizeDropsClick()
     {

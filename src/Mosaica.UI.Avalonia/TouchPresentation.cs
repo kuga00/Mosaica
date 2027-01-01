@@ -474,11 +474,15 @@ public sealed partial class MapControl
         {
             if (!display.CarryingCapacityResize && TryGetTouchTransform(raster, lease.Value, target, out var source, out var area))
             {
-                SendCompositionPacket(PresentationImages.Borrow(lease), raster, source,
-                    new(area.X, area.Y, area.Width, area.Height), target,
+                var placement = new PresentationRect(area.X, area.Y, area.Width, area.Height);
+                // An accepted frame has a known raster projection and draws overlays separately.
+                var location = raster.RasterViewport is { } rasterViewport
+                    ? new DisplayedRasterLocation(rasterViewport, source.ToSkia(), placement.ToSkia()) : (DisplayedRasterLocation?)null;
+                SendCompositionPacket(PresentationImages.Borrow(lease), raster, source, placement, target,
                     raster.Overlay is { Overlays.Count: > 0 } ? display.Snapshot : null, display.Snapshot.Attribution,
                     new(target.Camera.CenterWorld, target.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale),
-                    showLabels: raster.ShowLabels, inputSnapshot: display.Snapshot, drawEligibility: display.Eligibility, visualOnly: true);
+                    showLabels: raster.ShowLabels, inputSnapshot: display.Snapshot, drawEligibility: display.Eligibility,
+                    visualOnly: true, rasterLocation: location);
                 return;
             }
             // If this raster cannot cover the next camera, keep its most
@@ -496,10 +500,12 @@ public sealed partial class MapControl
                 destination = new(destination.X * sx, destination.Y * sy, destination.Width * sx, destination.Height * sy);
                 position = position with { LogicalSize = size };
             }
+            var previousLocation = display.CarryingCapacityResize ? null : previous.RasterLocation;
             SendCompositionPacket(PresentationImages.Borrow(lease), raster, previous.Source, destination,
                 previous.Viewport, display.CarryingCapacityResize ? null : previous.Overlay, previous.Attribution, position,
                 showLabels: previous.ShowLabels, inputSnapshot: previous.InputSnapshot, drawEligibility: display.Eligibility,
-                inertiaBackground: previous.InertiaBackground, inertiaSceneCoverage: previous.InertiaSceneCoverage, visualOnly: true);
+                inertiaBackground: previous.InertiaBackground, inertiaSceneCoverage: previous.InertiaSceneCoverage, visualOnly: true,
+                rasterLocation: previousLocation);
             return;
         }
         if (_compositionPacket is not null) SendEmptyCompositionSelection(PresentationInvalidation.Input);

@@ -1,0 +1,14 @@
+<Project Sdk="LibreWPF.Sdk/0.1.0-preview.74">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <WpfAssemblyPath Condition="'$(WpfAssemblyPath)' == ''">../../../src/Mosaica.UI.Wpf/bin/$(Configuration)/$(TargetFramework)/Mosaica.UI.Wpf.dll</WpfAssemblyPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Host/*.cs" LinkBase="Host" />
+    <Reference Include="Mosaica.UI.Wpf" HintPath="$(WpfAssemblyPath)" />
+    <ProjectReference Include="../../../src/Mosaica.Hosting.Skia/Mosaica.Hosting.Skia.csproj" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.4" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+  </ItemGroup>
+</Project>

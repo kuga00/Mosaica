@@ -15,11 +15,11 @@ internal sealed partial class TouchCheck
     private const uint NewWaterPixel = 0xa05228;
     private const int GapX = 12;
 
-    internal async Task RunBackgroundAsync(string scenario, FixtureTiles tiles, HttpClient client)
+    internal async Task RunBackgroundAsync(string scenario, MapStyle style, FixtureTiles tiles, HttpClient client)
     {
         if (scenario == "transform")
         {
-            await CheckBackgroundPreservesTransform(client);
+            await CheckBackgroundPreservesTransform(style, client);
             Console.WriteLine("BACKGROUND PASS transform");
             return;
         }
@@ -29,7 +29,7 @@ internal sealed partial class TouchCheck
 
         if (scenario == "none")
         {
-            await _map.StartAsync(_token);
+            _map.SetMapStyle(style);
             await Settled();
             await WithMapDrawPaused(gate => OpenZoomGap(gate, ParentPixel, null));
             await Settled();
@@ -40,7 +40,7 @@ internal sealed partial class TouchCheck
         tiles.Pause();
         try
         {
-            await _map.StartAsync(_token);
+            _map.SetMapStyle(style);
             await Until(() => tiles.Waiting > 0 && _frameNotices > 0);
             Require(_complete is null, "The first frame was complete while tiles were paused");
             var (gap, center) = scenario switch
@@ -88,10 +88,8 @@ internal sealed partial class TouchCheck
     private async Task ReplaceBackground(HttpClient client)
     {
         var camera = _map.Camera;
-        await using var replacement = await WpfMap.CreateAsync(FixtureTiles.Style(client, background: "#a05228"),
-            camera, _map.ActualWidth, _map.ActualHeight, _token);
-        await using var noBackground = await WpfMap.CreateAsync(FixtureTiles.Style(client, background: null),
-            camera, _map.ActualWidth, _map.ActualHeight, _token);
+        var replacement = FixtureTiles.Style(client, background: "#a05228");
+        var noBackground = FixtureTiles.Style(client, background: null);
         try
         {
             var replacementDraw = new DrawGate();
@@ -100,7 +98,7 @@ internal sealed partial class TouchCheck
                 await OpenZoomGap(gate, WaterPixel, null);
                 var old = Program.PresentedBitmap(_map);
                 var oldRow = CaptureRow();
-                var revision = RequestBackgroundContent(replacement);
+                var revision = await RequestBackgroundContent(replacement);
                 await WaitForOverlayApply(revision);
                 // The worker finishes the old draw before starting the applied replacement.
                 gate.Release.SetResult();
@@ -118,7 +116,7 @@ internal sealed partial class TouchCheck
             await WithMapDrawPaused(gate => OpenZoomGap(gate, NewWaterPixel, null));
             await Settled();
 
-            RequestBackgroundContent(noBackground);
+            await RequestBackgroundContent(noBackground);
             _map.Camera = camera;
             await Settled();
             await WithMapDrawPaused(gate => OpenZoomGap(gate, ParentPixel, null));
@@ -127,17 +125,16 @@ internal sealed partial class TouchCheck
         finally { await _map.DisposeAsync(); }
     }
 
-    private async Task CheckBackgroundPreservesTransform(HttpClient client)
+    private async Task CheckBackgroundPreservesTransform(MapStyle style, HttpClient client)
     {
-        await _map.StartAsync(_token);
+        _map.SetMapStyle(style);
         await Settled();
-        await using var replacement = await WpfMap.CreateAsync(FixtureTiles.Style(client, background: "#a05228"),
-            _map.Camera, _map.ActualWidth, _map.ActualHeight, _token);
+        var replacement = FixtureTiles.Style(client, background: "#a05228");
         try
         {
             var transform = new ScaleTransform(0.9, 0.9);
             _map.RenderTransform = transform;
-            RequestBackgroundContent(replacement);
+            await RequestBackgroundContent(replacement);
             await Settled();
             Require(ReferenceEquals(_map.RenderTransform, transform),
                 "Presenting the new background replaced the app's RenderTransform");
@@ -145,12 +142,12 @@ internal sealed partial class TouchCheck
         finally { await _map.DisposeAsync(); }
     }
 
-    private ulong RequestBackgroundContent(WpfMap source)
+    private async Task<ulong> RequestBackgroundContent(MapStyle style)
     {
-        var snapshot = source.Snapshot;
-        var content = snapshot.GetType().GetProperty("Content")!.GetValue(snapshot);
-        var setContent = typeof(MapModel).GetMethod("SetContent", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        return (ulong)setContent.Invoke(_map.Map, [content])!;
+        var revision = _map.Revision;
+        _map.SetMapStyle(style);
+        await Until(() => _map.Revision != revision);
+        return _map.Revision;
     }
 
     private async Task OpenZoomGap(DrawGate gate, uint gap, uint? center)

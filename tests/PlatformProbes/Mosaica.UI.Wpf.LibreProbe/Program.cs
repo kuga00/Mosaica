@@ -32,6 +32,7 @@ internal static class Program
         var touchCase = args is ["--touch-check", var scenario] ? scenario : null;
         var clickCase = args is ["--click-check", var click] ? click : null;
         var overlayCase = args is ["--overlay-check", var overlay] ? overlay : null;
+        var styleCase = args is ["--style-check", var styleScenario] ? styleScenario : null;
         var backgroundCase = args is ["--background-check", var background] ? background : null;
 #if WINDOWS_PROBE
         if (args is ["--check", ..]) return ScreenCheck.Suite(args);
@@ -41,7 +42,7 @@ internal static class Program
         if (args is ["--check"]) return TouchCheck.RunOverlaySuite();
 #endif
         bool interactive = evidence is null && touchCase is null && overlayCase is null
-            && clickCase is null && backgroundCase is null;
+            && clickCase is null && backgroundCase is null && styleCase is null;
         var uri = args switch
         {
             ["--style", var url] => new Uri(url),
@@ -127,12 +128,11 @@ internal static class Program
                 translucent: touchCase == "partial-fill" || overlayCase is "motion" or "fill-edits"
                     || clickCase == "fill" || backgroundCase == "translucent",
                 background: backgroundCase == "none" ? null : "#e0f1fa")
-                : await MapStyle.LoadAsync(uri, cancellationToken: cancellation);
+                : null;
             cancellation.ThrowIfCancellationRequested();
             var camera = uri is null ? new MapCamera(new LngLat(22.5, -21.943045533438177), 3)
                 : new MapCamera(new LngLat(139.767, 35.681), 12);
-            map = await WpfMap.CreateAsync(style, camera, Width, Height, cancellation);
-            cancellation.ThrowIfCancellationRequested();
+            map = new WpfMap(camera);
             map.FramePresented += (view, revision, sequence, width, height, complete) =>
                 Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
             map.Faulted += error => Console.Error.WriteLine(error);
@@ -141,6 +141,12 @@ internal static class Program
                 Background = new SolidColorBrush(Color.FromRgb(0x20, 0x40, 0x60)),
                 Child = map,
             };
+            if (styleCase is not null)
+            {
+                await StyleCheck.RunAsync(window, map, styleCase, cancellation);
+                if (!closing) window.Close();
+                return;
+            }
             if (markers > 0)
                 map.Map.ReplaceOverlays(OverlayExamples.Create(markers, map, Width, Height));
             if (overlayCase == "changes") tiles.Pause();
@@ -152,11 +158,12 @@ internal static class Program
             if (clickCase == "display") await touchCheck!.ClickBeforeFirstFrame();
             if (backgroundCase is not null)
             {
-                await touchCheck!.RunBackgroundAsync(backgroundCase, tiles, client);
+                await touchCheck!.RunBackgroundAsync(backgroundCase, style!, tiles, client);
                 if (!closing) window.Close();
                 return;
             }
-            await map.StartAsync(cancellation);
+            if (uri is null) map.SetMapStyle(style);
+            else map.SetMapStyle(uri, null);
             cancellation.ThrowIfCancellationRequested();
             if (clickCase is not null)
             {

@@ -18,7 +18,10 @@ internal sealed partial class TouchCheck
             "touch-edits", "glide-edits", "fill-edits", "late-resize"]);
         var clicks = RunProbeCases("click", ["display", "fill", "mouse", "touch", "touch-double", "notify", "resize", "zoom-queue", "style"]);
         var backgrounds = RunProbeCases("background", ["opaque", "translucent", "none", "replacement", "transform"]);
-        return overlays == 0 && clicks == 0 && backgrounds == 0 ? 0 : 1;
+        var touches = RunProbeCases("touch", ["drag-pinch", "tap", "tap-next", "third", "lost", "deactivated",
+            "reentry", "reentry-close", "reentry-touch", "capture-close", "partial-fill", "flick", "press", "wheel", "resize", "dpi", "camera", "close"]);
+        var styles = RunProbeCases("style", ["placed", "replace", "retry", "partial", "close", "start-retry", "pan-before-draw"]);
+        return overlays == 0 && clicks == 0 && backgrounds == 0 && touches == 0 && styles == 0 ? 0 : 1;
     }
 
     private static int RunProbeCases(string category, string[] scenarios)

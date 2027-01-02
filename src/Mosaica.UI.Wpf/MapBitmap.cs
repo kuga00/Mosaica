@@ -9,6 +9,17 @@ internal sealed class MapBitmap : FrameworkElement
 {
     private BitmapSource? _bitmap;
     private (BitmapSource Bitmap, Rect Bounds)? _fill;
+    private Action? _drawn;
+    private Action? _fillDrawn;
+
+    internal MapBitmap()
+    {
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible && (_drawn is not null || _fillDrawn is not null))
+                InvalidateVisual();
+        };
+    }
 
     internal static BitmapSource Freeze(SKPixmap pixels, double dpiX, double dpiY)
     {
@@ -36,16 +47,19 @@ internal sealed class MapBitmap : FrameworkElement
         return bitmap;
     }
 
-    internal void Present(BitmapSource bitmap, Matrix transform)
+    internal void Present(BitmapSource bitmap, Matrix transform, Action? drawn = null)
     {
         _bitmap = bitmap;
+        _drawn = drawn;
         _fill = null;
+        _fillDrawn = null;
         InvalidateAndTransform(this, transform);
     }
 
-    internal void FillBlank(BitmapSource bitmap, Rect bounds, Matrix transform)
+    internal void FillBlank(BitmapSource bitmap, Rect bounds, Matrix transform, Action drawn)
     {
         _fill = (bitmap, bounds);
+        _fillDrawn = drawn;
         InvalidateAndTransform(this, transform);
     }
 
@@ -53,6 +67,7 @@ internal sealed class MapBitmap : FrameworkElement
     {
         if (_fill is null) return;
         _fill = null;
+        _fillDrawn = null;
         InvalidateAndTransform(this, RenderTransform.Value);
     }
 
@@ -62,6 +77,12 @@ internal sealed class MapBitmap : FrameworkElement
         // A new transform invalidates its retained visual even when the values match.
         element.InvalidateVisual();
         element.RenderTransform = new MatrixTransform(transform);
+    }
+
+    internal void CancelDrawNotification()
+    {
+        _drawn = null;
+        _fillDrawn = null;
     }
 
     protected override void OnRender(DrawingContext drawingContext)
@@ -90,5 +111,11 @@ internal sealed class MapBitmap : FrameworkElement
             }
         }
         drawingContext.DrawImage(bitmap, covered);
+        if (!IsVisible) return;
+        var drawn = _drawn;
+        var fillDrawn = _fillDrawn;
+        CancelDrawNotification();
+        drawn?.Invoke();
+        fillDrawn?.Invoke();
     }
 }

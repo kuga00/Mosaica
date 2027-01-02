@@ -4,7 +4,7 @@ using Mosaica.Hosting.Skia;
 
 namespace Mosaica.UI.Wpf.LibreProbe;
 
-internal sealed class FixtureTiles : HttpMessageHandler
+internal sealed class FixtureTiles(bool immediate = false) : HttpMessageHandler
 {
     private const string Json = """
         {
@@ -31,13 +31,47 @@ internal sealed class FixtureTiles : HttpMessageHandler
 
     private const string BackgroundLayer = """{"id":"water","type":"background","paint":{"background-color":"#e0f1fa"}},""";
 
-    internal static MapStyle Style(HttpClient client, bool translucent = false, string? background = "#e0f1fa")
+    internal static MapStyle Style(HttpClient client, bool translucent = false, string? background = "#e0f1fa",
+        bool partial = false, string attribution = "Synthetic map")
     {
         var json = background is null ? Json.Replace(BackgroundLayer, "", StringComparison.Ordinal)
             : Json.Replace("#e0f1fa", background, StringComparison.Ordinal);
         if (translucent)
             json = json.Replace("\"background-color\":", "\"background-opacity\":0.5,\"background-color\":", StringComparison.Ordinal);
+        json = json.Replace("Synthetic map", attribution, StringComparison.Ordinal);
+        if (partial)
+            json = json.Replace("\"fixture\": {", "\"ignored\":{\"type\":\"raster\"},\"fixture\": {", StringComparison.Ordinal);
         return MapStyle.Parse(json, new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client });
+    }
+
+    internal static void WriteArchive(string path)
+    {
+        byte[] root = [1, 0, 1, (byte)Tile.Length, 1];
+        byte[] metadata = "{}"u8.ToArray();
+        const int headerSize = 127;
+        int metadataOffset = headerSize + root.Length;
+        int tileOffset = metadataOffset + metadata.Length;
+        var bytes = new byte[tileOffset + Tile.Length];
+        "PMTiles"u8.CopyTo(bytes);
+        bytes[7] = 3;
+        Write(8, headerSize);
+        Write(16, root.Length);
+        Write(24, metadataOffset);
+        Write(32, metadata.Length);
+        Write(40, tileOffset);
+        Write(56, tileOffset);
+        Write(64, Tile.Length);
+        Write(72, 1);
+        Write(80, 1);
+        Write(88, 1);
+        bytes[96] = bytes[97] = bytes[98] = bytes[99] = 1;
+        root.CopyTo(bytes, headerSize);
+        metadata.CopyTo(bytes, metadataOffset);
+        Tile.CopyTo(bytes, tileOffset);
+        System.IO.File.WriteAllBytes(path, bytes);
+
+        void Write(int offset, int value) =>
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(offset), (ulong)value);
     }
 
     private TaskCompletionSource? gate;
@@ -57,7 +91,7 @@ internal sealed class FixtureTiles : HttpMessageHandler
             try { await pending.Task.WaitAsync(cancellationToken); }
             finally { Interlocked.Decrement(ref waiting); }
         }
-        await Task.Delay(300, cancellationToken);
+        if (!immediate) await Task.Delay(300, cancellationToken);
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Tile) };
     }
 }

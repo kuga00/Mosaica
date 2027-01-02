@@ -67,7 +67,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     internal ViewportSnapshot? DisplayedViewport(MapSnapshot snapshot) =>
         _running && !_presentationToken.IsCancellationRequested
-        && _visible is { } image && ReferenceEquals(image.Content, snapshot.Content)
+        && _visible is { } image && snapshot.Content is not null
         && _displayedViewport is { } viewport && image.Range.Visible.Metrics == viewport.Metrics
         && viewport.Metrics == new ViewportMetrics(new SizeD(snapshot.Viewport.Width, snapshot.Viewport.Height),
             snapshot.Viewport.DeviceScale)
@@ -96,24 +96,26 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void Apply(MapSnapshot snapshot, CancellationToken cancellationToken)
     {
-        if (_disposed || _view.IsClosing || !snapshot.IsRunning) return;
+        if (_disposed || _view.IsClosing || !snapshot.IsRunning
+            || !ReferenceEquals(snapshot.Content, _view.Snapshot.Content)) return;
 
         _presentationToken = cancellationToken;
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         var content = snapshot.Content;
-        if (_applied is { } applied && (applied.Viewport != snapshot.Viewport
-            || !ReferenceEquals(applied.Content, content)))
+        if (content is null || _applied is { } applied && applied.Viewport != snapshot.Viewport)
         {
             _view.InvalidateClicks();
             _displayedViewport = null;
         }
-        _overlays.Update(snapshot, viewport, _view.IsPanning, cancellationToken);
+        if (_visible is not { } shown || content is null || ReferenceEquals(shown.Content, content))
+            _overlays.Update(snapshot, viewport, _view.IsPanning, cancellationToken);
         if (_applied is { } previous && SameMapInputs(previous, snapshot))
         {
             _applied = snapshot;
             return;
         }
         ApplyMap(snapshot, viewport, content);
+        _view.ObserveCamera(snapshot.Camera);
     }
 
     internal static bool SameMapInputs(MapSnapshot first, MapSnapshot second) =>
@@ -124,7 +126,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         if (_deferredFill is { } deferred && (deferred.Range.Visible != viewport || !ReferenceEquals(deferred.Content, content)))
             _deferredFill = null;
-        if (_fillSequence is not null && _visible is { } basis && !CanKeepFill(basis, content, viewport))
+        if (_fillSequence is not null && _visible is { } basis && basis.Range.Visible.Metrics != viewport.Metrics)
             ClearFill();
         if (content is null)
         {
@@ -139,9 +141,14 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _applyPending = _acquiring && !_panDeferred;
         if (!_running)
         {
-            _running = true;
             _session.FrameInvalidated += OnInvalidated;
-            _session.Start();
+            try { _session.Start(); }
+            catch
+            {
+                _session.FrameInvalidated -= OnInvalidated;
+                throw;
+            }
+            _running = true;
         }
 
         if (_visible is { } visible && ReferenceEquals(visible.Content, content))
@@ -152,7 +159,6 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         }
 
         if (_panDeferred) return;
-        _view.SetAttribution(string.Join(" · ", snapshot.Attribution.Entries.Select(entry => entry.DisplayText)));
         RequestFrame();
     }
 
@@ -160,7 +166,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         try
         {
-            if (_applied is { } applied) _overlays.EndPan(applied);
+            if (_applied is { } applied && (_visible is null || ReferenceEquals(_visible.Content, applied.Content)))
+                _overlays.EndPan(applied);
             if (_panDeferred && _applied is { } latest)
                 ApplyMap(latest, MapInputInteraction.SnapshotViewport(latest), latest.Content);
             if (!_view.IsPanning && _deferredFill is { } deferred)
@@ -184,6 +191,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void Configure(MapSnapshot snapshot, MapContent content)
     {
+        if (!ReferenceEquals(content, _view.Snapshot.Content)) return;
         var viewport = MapInputInteraction.SnapshotViewport(snapshot);
         var draw = PanBufferViewport.Create(snapshot);
         // A smaller margin can mask a resize. Frames for the old visible size cannot complete the new request.
@@ -208,11 +216,11 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void OnInvalidated(object? sender, MultiSourceFrameInvalidatedEventArgs args)
     {
-        if (!_running || Interlocked.Exchange(ref _notificationPosted, 1) != 0) return;
+        if (Interlocked.Exchange(ref _notificationPosted, 1) != 0) return;
         _dispatcher.InvokeAsync(() =>
         {
             Interlocked.Exchange(ref _notificationPosted, 0);
-            RequestFrame();
+            if (_running) RequestFrame();
         }, DispatcherPriority.Render);
     }
 
@@ -228,6 +236,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         if (!_running || _view.IsClosing || _applied is not { Content: { } content } snapshot
             || snapshot.Viewport.Width == 0 || snapshot.Viewport.Height == 0
+            || !ReferenceEquals(content, _view.Snapshot.Content) || !ReferenceEquals(content, _configuredContent)
             || _applyPending || _submitted is not { } submitted || _session.GetFrameRequest() is not { } key)
             return null;
 
@@ -236,7 +245,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             && visible.Sequence == key.Sequence)
             return null;
 
-        return new RenderRequest(content, submitted, key.Generation, key.Submission, key.Sequence);
+        return new RenderRequest(snapshot, content, submitted, key.Generation, key.Submission, key.Sequence);
     }
 
     private async Task RenderLoopAsync()
@@ -277,7 +286,12 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             catch (Exception error)
             {
                 if (_pending == request) _pending = null;
-                _view.ReportFault(error);
+                if (!_view.IsClosing)
+                {
+                    if (error is not OperationCanceledException)
+                        _view.ReportDrawFailure(request.Snapshot, () => IsCurrent(request));
+                    _view.ReportFault(error);
+                }
             }
         }
     }
@@ -291,7 +305,12 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             _acquiring = true;
             try
             {
-                frame = await Task.Run(() => _session.TryAcquireRequestedFrame(request.Generation, request.Submission));
+                FrameLoadObservation? failure = null;
+                frame = await Task.Run(() => _session.TryAcquireRequestedFrameWithLoadObservation(
+                    request.Generation, request.Submission, value => failure = value));
+                if (failure is { } observation)
+                    _view.ReportDrawFailure(request.Snapshot, () => IsCurrent(request)
+                        && _session.InvalidationSequence == observation.Sequence, observation.Failures);
             }
             finally
             {
@@ -335,7 +354,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
                 using var pixels = target.OwnedSurface!.PeekPixels();
                 return new RenderedMap(MapBitmap.Freeze(pixels, scale * 96, scale * 96), request.Content,
                     request.Range, frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence, frame.IsComplete,
-                    BackgroundPaint.GetOpaqueFill(frame.Backgrounds));
+                    BackgroundPaint.GetOpaqueFill(frame.Backgrounds), frame.LoadFailures);
             }
         }
         finally
@@ -348,6 +367,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     {
         // Unlike FrameAdmissionPolicy, WPF can show a slightly older, overlapping image during movement.
         if (_view.IsClosing || _applied is not { } snapshot || !ReferenceEquals(snapshot.Content, image.Content)
+            || !ReferenceEquals(_view.Snapshot.Content, image.Content)
             || (_visible is { } previous && image.Sequence <= previous.Sequence)
             || (!image.Complete && image.Sequence <= _fillSequence))
             return;
@@ -377,7 +397,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             {
                 case PanPreviewAction.FillBlank:
                 case PanPreviewAction.KeepPrevious when canFillBlank:
-                    if (TryFillBlank(image, visible!, viewport, action))
+                    if (TryFillBlank(image, visible!, viewport, action, () => _view.ReportDraw(snapshot,
+                        image.LoadFailures, () => _fillSequence == image.Sequence && IsCurrentDraw())))
                         ReportPresented(snapshot, false, image.Sequence);
                     return;
                 case PanPreviewAction.KeepPrevious:
@@ -385,16 +406,30 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             }
         }
 
+        var contentChanged = !ReferenceEquals(_visible?.Content, image.Content);
+        if (contentChanged) _view.InvalidateClicks();
         _visible = image;
         _deferredFill = null;
         _fillSequence = null;
         var transform = ImageTransform(image.Range.Draw, viewport);
         _displayedViewport = viewport;
-        _view.PresentBitmap(image.Bitmap, transform, image.OpaqueBackground);
+        _view.PresentBitmap(image.Bitmap, transform, image.OpaqueBackground,
+            () => _view.ReportDraw(snapshot, image.LoadFailures, () => ReferenceEquals(_visible, image) && IsCurrentDraw()));
+        _view.SetAttribution(string.Join(" · ", snapshot.Attribution.Entries.Select(entry => entry.DisplayText)));
+        if (contentChanged) _overlays.Update(snapshot, viewport, _view.IsPanning, _presentationToken);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
+
+        bool IsCurrentDraw()
+        {
+            var current = _view.Snapshot;
+            return !_view.IsClosing && ReferenceEquals(image.Content, current.Content)
+                && snapshot.Viewport == current.Viewport && image.Generation == _session.Generation
+                && image.Submission == _session.SubmissionRevision;
+        }
     }
 
-    private bool TryFillBlank(RenderedMap image, RenderedMap visible, ViewportSnapshot viewport, PanPreviewAction action)
+    private bool TryFillBlank(RenderedMap image, RenderedMap visible, ViewportSnapshot viewport,
+        PanPreviewAction action, Action drawn)
     {
         var old = ImageTransform(visible.Range.Draw, viewport);
         var covered = new Rect(old.OffsetX, old.OffsetY, visible.Bitmap.Width, visible.Bitmap.Height);
@@ -412,12 +447,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _deferredFill = null;
         _fillSequence = image.Sequence;
         _view.FillBlank(image.Bitmap, new Rect(fill.OffsetX - old.OffsetX, fill.OffsetY - old.OffsetY,
-            image.Bitmap.Width, image.Bitmap.Height), old);
+            image.Bitmap.Width, image.Bitmap.Height), old, drawn);
         return true;
     }
-
-    private static bool CanKeepFill(RenderedMap visible, MapContent? content, ViewportSnapshot viewport) =>
-        ReferenceEquals(visible.Content, content) && visible.Range.Visible.Metrics == viewport.Metrics;
 
     private void ClearFill()
     {
@@ -427,9 +459,10 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
 
     private void ReportPresented(MapSnapshot snapshot, bool complete, long sequence)
     {
-        _view.ReportFrame(CurrentMapSnapshot(snapshot), complete, sequence);
+        var presented = CurrentMapSnapshot(snapshot);
+        _view.ReportFrame(presented, complete, sequence);
         if (!_view.IsClosing)
-            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(CurrentMapSnapshot(snapshot).Revision, (ulong)sequence));
+            FrameInvalidated?.Invoke(this, new MapFrameInvalidatedEventArgs(presented.Revision, (ulong)sequence));
     }
 
     private MapSnapshot CurrentMapSnapshot(MapSnapshot applied)
@@ -437,6 +470,9 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         var current = _view.Snapshot;
         return SameMapInputs(applied, current) ? current : applied;
     }
+
+    private bool IsCurrent(RenderRequest request) => !_view.IsClosing && SameMapInputs(request.Snapshot, _view.Snapshot)
+        && request.Generation == _session.Generation && request.Submission == _session.SubmissionRevision;
 
     private bool IsCurrentComplete(RenderedMap image, ViewportSnapshot viewport) =>
         image.Complete && image.Range.Visible == viewport
@@ -487,7 +523,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     }
 
     private sealed record Submission(ViewportSnapshot Visible, ViewportSnapshot Draw);
-    private sealed record RenderRequest(MapContent Content, Submission Range, long Generation, long Submission, long Sequence);
+    private sealed record RenderRequest(MapSnapshot Snapshot, MapContent Content, Submission Range, long Generation, long Submission, long Sequence);
     private sealed record RenderedMap(BitmapSource Bitmap, MapContent Content, Submission Range,
-        long Generation, long Submission, long Sequence, bool Complete, StyleColor? OpaqueBackground);
+        long Generation, long Submission, long Sequence, bool Complete, StyleColor? OpaqueBackground,
+        IReadOnlyList<MapLoadFailure>? LoadFailures);
 }

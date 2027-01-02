@@ -50,8 +50,7 @@ internal sealed class WpfOverlayLayer(WpfMap view)
         _destination = visible;
         if (_displayed is { } displayed)
         {
-            if (displayed.Request.Visible.Metrics != visible.Metrics
-                || !ReferenceEquals(displayed.Request.Snapshot.Content, snapshot.Content))
+            if (displayed.Request.Visible.Metrics != visible.Metrics)
                 Clear();
             else
                 _visual.RenderTransform = new MatrixTransform(Placement(displayed.Request.Draw, visible));

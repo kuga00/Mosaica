@@ -368,43 +368,71 @@ public sealed partial class D1PresentationAdapterTests
     {
         await using var stage = new MapOverlayClickTests.AppCameraStage();
         await stage.Start(marker, CreatePixelContent("app-far", "#ff0000", "credit", background: "#123456").Content);
-        var adapter = stage.Map.StyleEntryAdapterForTesting!;
         var handler = stage.Map.CompositionHandlerForTesting!;
+        // Start from an app preview still backed by the original accepted raster.
+        var nearby = new MapCamera(new LngLat(1, 0), 4);
+        stage.Map.Center = nearby.Center;
+        Assert.NotNull(stage.Map.CompositionPacketForTesting);
+        await stage.ExpectPreview(nearby);
+
         var target = new MapCamera(new LngLat(120, 0), 4);
-        stage.Map.Center = target.Center;
-        for (var i = 0; i < 100 && adapter.SnapshotForTesting?.Camera != target; i++) { Draw(); await Task.Delay(5); }
-        Draw();
-
-        // Stands in for a picture of the far place that arrived too late to become the accepted frame.
-        var metrics = new ViewportMetrics(new SizeD(400, 300), 1);
-        var place = new ViewportSnapshot(new CameraState(WebMercator.Project(target.Center), 4, 0, Insets.Zero),
-            stage.Initial.Frame.Viewport.Metrics);
-        var images = PresentationImages.TryCreate(stage.Initial)!;
-        var packet = new PresentationPacket(default, new(images), new(0, 0, images.Geometry.Width, images.Geometry.Height),
-            default, place, stage.Model.Snapshot, stage.Model.Snapshot.Attribution,
-            new(place.Camera.CenterWorld, 4, metrics.LogicalSize, 1)) { VisualOnly = true };
-        var late = 0;
-        handler.BeforeLateSingleDrawForTesting = () => Interlocked.Increment(ref late);
-        Assert.False(handler.SetLateSingle(new(packet, (long.MaxValue, 0)), new ViewportSnapshot(place.Camera, metrics)));
-        for (var i = 0; i < 20; i++) Draw();
-        Assert.True(late > 0, "The far picture is not shown.");
-
-        stage.Map.Zoom = 5;
-        for (var i = 0; i < 100 && adapter.SnapshotForTesting?.Camera.Zoom != 5; i++) { Draw(); await Task.Delay(5); }
-        late = 0;
-        for (var i = 0; i < 20; i++) Draw();
-        Assert.True(late > 0, "The far picture is not shown after the zoom.");
-        var drawn = (ViewportSnapshot)typeof(PresentationHandler).GetField("_lateSingleTarget",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(handler)!;
-        Assert.Equal(5, drawn.Camera.Zoom);
-        handler.SetLateSingle(null);
-
-        void Draw()
+        using (var capture = new CompositionCapture(stage.Map, 400, 300))
         {
-            stage.Map.InvalidateVisual();
-            using (stage.Window.CaptureRenderedFrame()) { }
-            using var surface = new InjectedSkiaFeature(400, 300, 1);
-            handler.RenderWithFeature(surface);
+            try
+            {
+                stage.Map.Center = target.Center;
+                await ApplyHoldAndWaitForCamera(target);
+
+                // Stands in for a picture of the far place that arrived too late to become the accepted frame.
+                var metrics = new ViewportMetrics(new SizeD(400, 300), 1);
+                var place = new ViewportSnapshot(new CameraState(WebMercator.Project(target.Center), 4, 0, Insets.Zero),
+                    stage.Initial.Frame.Viewport.Metrics);
+                var images = PresentationImages.TryCreate(stage.Initial)!;
+                var snapshot = stage.Model.Snapshot;
+                var packet = new PresentationPacket(default, new(images), new(0, 0, images.Geometry.Width, images.Geometry.Height),
+                    default, place, snapshot, snapshot.Attribution,
+                    new(place.Camera.CenterWorld, 4, metrics.LogicalSize, 1)) { VisualOnly = true };
+                Assert.False(handler.SetLateSingle(new(packet, (long.MaxValue, 0)), new ViewportSnapshot(place.Camera, metrics)));
+                ExpectLateDraw(4, "The far picture is not shown.");
+
+                capture.DeliverMessages();
+                stage.Map.Zoom = 5;
+                await ApplyHoldAndWaitForCamera(new MapCamera(target.Center, 5));
+                ExpectLateDraw(5, "The far picture is not shown after the zoom.");
+            }
+            finally
+            {
+                handler.BeforeLateSingleDrawForTesting = null;
+                handler.SetLateSingle(null);
+                capture.DeliverMessages();
+            }
+
+            async Task ApplyHoldAndWaitForCamera(MapCamera camera)
+            {
+                // Apply the input's hold before the UI can resubmit the old raster.
+                capture.DeliverMessages();
+                var hold = handler.HoldTarget;
+                Assert.NotNull(hold);
+                Assert.Equal(WebMercator.Project(camera.Center), hold.Center);
+                Assert.Equal(camera.Zoom, hold.Zoom);
+
+                for (var i = 0; i < 100 && stage.Map.CompositionHoldConfirmedForTesting?.Camera != camera; i++)
+                    await Task.Delay(5);
+                Assert.Equal(camera, stage.Map.CompositionHoldConfirmedForTesting?.Camera);
+                Assert.Same(hold, handler.HoldTarget);
+            }
+
+            void ExpectLateDraw(double zoom, string message)
+            {
+                var late = false;
+                handler.BeforeLateSingleDrawForTesting = () => late = true;
+                using var surface = new InjectedSkiaFeature(400, 300, 1);
+                Assert.True(capture.Draw(surface) && late, message);
+                handler.BeforeLateSingleDrawForTesting = null;
+                var drawn = (ViewportSnapshot)typeof(PresentationHandler).GetField("_lateSingleTarget",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(handler)!;
+                Assert.Equal(zoom, drawn.Camera.Zoom);
+            }
         }
         await stage.ExpectFinal();
     });

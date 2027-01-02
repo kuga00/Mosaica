@@ -15,7 +15,7 @@ using SkiaSharp;
 namespace Mosaica.UI.Avalonia.Tests;
 
 [Collection("AvaloniaHeadless")]
-public sealed class MapOverlayClickTests
+public sealed partial class MapOverlayClickTests
 {
     private const string Background = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}}]}""";
     private const string WithTiles = """{"version":8,"sources":{"v":{"type":"vector","tiles":["https://fixture.test/tiles/{z}/{x}/{y}"]}},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#123456"}},{"id":"v","type":"fill","source":"v","source-layer":"v","paint":{"fill-color":"#000000"}}]}""";

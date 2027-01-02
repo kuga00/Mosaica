@@ -257,7 +257,8 @@ public sealed partial class MapControl
     }
 
     internal void RequestCompositionInputInvalidation(ulong sequence, MapViewport? viewport,
-        MapCamera? camera, MapCamera? releaseCamera = null, bool relativeZoom = false, bool touch = false)
+        MapCamera? camera, MapCamera? releaseCamera = null, bool relativeZoom = false, bool touch = false,
+        bool appCamera = false)
     {
         var session = _compositionSession;
         if (!global::Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
@@ -277,6 +278,10 @@ public sealed partial class MapControl
 
         void InvalidateInput()
         {
+            // An app camera reuses the wheel's early image; only a wheel continues inertia.
+            // Hold a picture outside the new view instead, so partial images can replace it.
+            var movesPicture = relativeZoom || appCamera && !_isPanning
+                && camera is { } target && AcceptedPictureReaches(target);
             InvalidateWheelFrameAcquisition();
             if (!ReferenceEquals(session, _compositionSession)
                 || _presentationAdapter?.InputSequenceForTesting != sequence) return;
@@ -295,7 +300,7 @@ public sealed partial class MapControl
             else
                 _touch.CancelTaps();
             if (_resumedDrag is { } resumed && sequence != resumed.StopInput) EndResumedDrag();
-            if (relativeZoom || viewport is not null) ClearPressPresentationHold();
+            if (movesPicture || viewport is not null) ClearPressPresentationHold();
             else
             {
                 CheckPressPresentationCompatibility(_presentationAdapter?.SnapshotForTesting);
@@ -322,7 +327,7 @@ public sealed partial class MapControl
             var adapter = _presentationAdapter;
             var snapshot = adapter?.SnapshotForTesting;
             var deferFallback = false;
-            if (relativeZoom && TryKeepCompositionWheel(session, adapter, snapshot, sequence,
+            if (movesPicture && TryKeepCompositionWheel(session, adapter, snapshot, sequence,
                 out var retained, out deferFallback))
             {
                 if (retained is not null && MatchesWheelPresentation(retained)
@@ -356,7 +361,7 @@ public sealed partial class MapControl
                 var hold = BeginCompositionHold(sequence, camera ?? releaseCamera, relativeZoom, releaseCamera is not null);
                 if (relativeZoom && hold is not null && IsCurrentWheelInput(session, adapter, snapshot, sequence)
                     && TryContinueInertiaWheelPlacement(sequence, hold, snapshot)) return;
-                if (SendEmptyCompositionSelection(PresentationInvalidation.Input, hold) && relativeZoom
+                if (SendEmptyCompositionSelection(PresentationInvalidation.Input, hold) && movesPicture
                     && IsCurrentWheelInput(session, adapter, snapshot, sequence))
                 {
                     _wheelEarlyInput = sequence;
@@ -382,6 +387,12 @@ public sealed partial class MapControl
             inertiaSceneCoverage: packet.InertiaSceneCoverage, visualOnly: release.NaturalEnd,
             provisionalEligibility: release.Eligibility);
     }
+
+    private bool AcceptedPictureReaches(MapCamera camera) =>
+        _adapterFrameOwner is { } owner && RetainedImageTransform.TryCreate(owner.Frame.Viewport,
+            new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
+                new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling())),
+            out var placement, allowExtendedZoom: true) && placement.Intersects(Bounds.Size);
 
     private void FinishDeferredWheelInvalidation()
     {
@@ -654,6 +665,17 @@ public sealed partial class MapControl
         && accepted.Viewport == target.Viewport && ReferenceEquals(accepted.Content, target.Content)
         && accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds)
         && FindWheelOverlayBasis(packet, owner, accepted, target) is not null;
+
+    // Close inputs (an app sets Center, then Zoom) can apply an older one's snapshot in
+    // between. It can place nothing for the latest input, so keep the picture until that applies.
+    // Without markers, resending the picture where it is would also use up the early image.
+    private bool KeepsPictureForNextInput() =>
+        _wheelEarlyInput is { } input && _wheelBeforeInput is { } before
+        && _wheelRetainedInputPacket is { } retained && MatchesWheelPresentation(retained)
+        && _presentationAdapter is { SnapshotForTesting: { } applied } adapter
+        && (!applied.SameMapPosition(before) || applied.Overlays.Count == 0 && retained.WheelOverlay is null)
+        && !adapter.AppliesCurrentImageInput(applied)
+        && adapter.IsRetainedOverlayWheelApplyPending(input);
 
     private void RetryPendingWheelOverlayPreview()
     {

@@ -910,6 +910,10 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool RequestCamera(MapCamera camera) =>
         EmitInput(camera, null, null);
 
+    // The app changed Center or Zoom: the shown picture follows at once, like a wheel step.
+    internal bool RequestAppCamera(MapCamera camera) =>
+        EmitInput(camera, null, null, appCamera: true);
+
     internal bool RequestReleaseCamera(MapCamera camera) =>
         EmitInput(camera, null, null, ordinaryRelease: true);
 
@@ -1852,7 +1856,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         bool ordinaryRelease = false, WheelStepRequest? wheel = null, Action<WheelStepResult?>? onWheelResult = null,
         ConditionalCameraRequest? conditionalCamera = null, Func<bool>? conditionalStillCurrent = null,
         Action<ConditionalCameraResult?>? onConditionalResult = null,
-        TouchCameraRequest? touch = null, Action<TouchCameraResult?>? onTouchResult = null)
+        TouchCameraRequest? touch = null, Action<TouchCameraResult?>? onTouchResult = null, bool appCamera = false)
     {
         ulong sequence = 0;
         long originLoss = 0;
@@ -1904,7 +1908,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             _control.BeginSingleInput(sequence, viewport is not null);
             _control.RequestCompositionInputInvalidation(sequence, viewport, camera, ordinaryRelease ? conditionalCamera?.Target ?? camera : null,
-                relativeZoom: relativeZoom is not null || wheel is not null, touch: touch.HasValue);
+                relativeZoom: relativeZoom is not null || wheel is not null, touch: touch.HasValue, appCamera: appCamera);
             _control.RetireTemporaryPanPreviewForNewRequest(preserveSingle: true, inputSequence: sequence);
             if (touch.HasValue) BeforeTouchSendForTesting?.Invoke();
         }
@@ -3387,7 +3391,7 @@ public sealed partial class MapControl
         {
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
-                if (KeepsInertiaWheelHold()) return;
+                if (KeepsInertiaWheelHold() || KeepsPictureForNextInput()) return;
                 if (_compositionPacket?.WheelOverlay is not null
                     || _adapterAcceptedSnapshot is { Overlays.Count: > 0 } && _wheelRetainedInputPacket is not null)
                 {
@@ -4343,7 +4347,7 @@ public sealed partial class MapControl
         {
             if (_panPreviewCandidateIdentity is not null || !_isPanning)
                 ClearPanPreview();
-            _presentationAdapter!.RequestCamera(new MapCamera(Center, Zoom));
+            _presentationAdapter!.RequestAppCamera(new MapCamera(Center, Zoom));
         }
     }
 

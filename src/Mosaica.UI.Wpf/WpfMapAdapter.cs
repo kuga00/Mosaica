@@ -154,15 +154,24 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             _running = true;
         }
 
-        if (_visible is { } visible && ReferenceEquals(visible.Content, content))
-        {
-            var transform = ImageTransform(visible.Range.Draw, viewport);
-            _displayedViewport = viewport;
-            _view.MoveBitmap(transform);
-        }
+        if (PlaceVisible(content, viewport)) _displayedViewport = viewport;
 
         if (_panDeferred) return;
         RequestFrame();
+    }
+
+    private bool PlaceVisible(MapContent? content, ViewportSnapshot viewport)
+    {
+        if (_visible is not { } visible || !ReferenceEquals(visible.Content, content)) return false;
+        _view.MoveBitmap(ImageTransform(visible.Range.Draw, viewport));
+        return true;
+    }
+
+    // The camera or size can change while the map is stopped. Its last picture must match them when it returns.
+    internal void PlaceStopped(MapSnapshot snapshot)
+    {
+        var viewport = MapInputInteraction.SnapshotViewport(snapshot);
+        if (PlaceVisible(snapshot.Content, viewport)) _overlays.Place(viewport);
     }
 
     internal void EndPan()
@@ -419,7 +428,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _view.PresentBitmap(image.Bitmap, transform, image.OpaqueBackground,
             () => _view.ReportDraw(snapshot, image.LoadFailures, () => ReferenceEquals(_visible, image) && IsCurrentDraw()));
         var attribution = snapshot.Attribution;
-        _view.SetAttribution(string.Join(" · ", attribution.Entries.Select(entry => entry.DisplayText)));
+        _view.SetAttribution(attribution);
         if (contentChanged) _overlays.Update(snapshot, viewport, _view.IsPanning, _presentationToken);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
         // Last, because this can run app code that changes or disposes the map.
@@ -511,7 +520,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
             _configuredContent = null;
             _submitted = null;
             _panDeferred = false;
-            _visible = null;
+            // The visible image stays for a map that returns to the screen.
             _deferredFill = null;
             ClearFill();
             _retried = null;
@@ -524,7 +533,12 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     public async ValueTask DisposeAsync()
     {
         await StopAsync(CancellationToken.None).ConfigureAwait(false);
-        await _dispatcher.InvokeAsync(() => _disposed = true).Task.ConfigureAwait(false);
+        await _dispatcher.InvokeAsync(() =>
+        {
+            _disposed = true;
+            _visible = null;
+            _overlays.Clear();
+        }).Task.ConfigureAwait(false);
         await _session.DisposeAsync().ConfigureAwait(false);
     }
 

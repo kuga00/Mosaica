@@ -16,8 +16,9 @@ internal sealed class MapStyleEntry(
     MapModel model, Action<Action> post, Func<bool> canStart, Func<ValueTask> startModel, Action<Exception> reportFault,
     Func<MapStyleRequest, CancellationToken, ValueTask<OwnedMapContent>>? prepare = null)
 {
-    private sealed class Request
+    private sealed class Request(MapStyleRequest input)
     {
+        internal MapStyleRequest Input { get; } = input;
         internal CancellationTokenSource Cancellation { get; } = new();
         internal Task CancellationFinished { get; set; } = Task.CompletedTask;
         internal bool PreparationFinished { get; set; }
@@ -58,7 +59,7 @@ internal sealed class MapStyleEntry(
         if (_pending is { } input)
         {
             _pending = null;
-            var request = new Request();
+            var request = new Request(input);
             _current = request;
             model.SetLoadStatus(MapLoadState.Loading, []);
             QueueLoad(request, MapLoadState.Loading, []);
@@ -69,6 +70,21 @@ internal sealed class MapStyleEntry(
             request.Prepared = null;
             Track(ApplyAsync(request, candidate));
         }
+    }
+
+    // The view left the screen. An unfinished request starts over at the next Resume.
+    // An applied style stays and reports its load result again when it is drawn again.
+    internal void Suspend()
+    {
+        if (_closing) return;
+        var request = _current;
+        var pending = _pending;
+        if (request is { PreparationFinished: false } or { Prepared: not null }) pending = request.Input;
+        CancelRequest();
+        _pending = pending;
+        if (request?.Applied is { } content)
+            _current = new Request(request.Input) { PreparationFinished = true, Applied = content };
+        ClearStatus();
     }
 
     private async Task PrepareAsync(Request request, MapStyleRequest input)

@@ -32,7 +32,7 @@ internal sealed class FixtureTiles(bool immediate = false) : HttpMessageHandler
     private const string BackgroundLayer = """{"id":"water","type":"background","paint":{"background-color":"#e0f1fa"}},""";
 
     internal static MapStyle Style(HttpClient client, bool translucent = false, string? background = "#e0f1fa",
-        bool partial = false, string attribution = "Synthetic map")
+        bool partial = false, string attribution = "Synthetic map", MapCustomAttribution? extra = null)
     {
         var json = background is null ? Json.Replace(BackgroundLayer, "", StringComparison.Ordinal)
             : Json.Replace("#e0f1fa", background, StringComparison.Ordinal);
@@ -41,7 +41,7 @@ internal sealed class FixtureTiles(bool immediate = false) : HttpMessageHandler
         json = json.Replace("Synthetic map", attribution, StringComparison.Ordinal);
         if (partial)
             json = json.Replace("\"fixture\": {", "\"ignored\":{\"type\":\"raster\"},\"fixture\": {", StringComparison.Ordinal);
-        return MapStyle.Parse(json, new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client });
+        return MapStyle.Parse(json, new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client, CustomAttribution = extra });
     }
 
     internal static void WriteArchive(string path)

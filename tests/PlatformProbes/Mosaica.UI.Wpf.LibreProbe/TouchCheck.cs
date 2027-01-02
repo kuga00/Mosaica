@@ -138,7 +138,7 @@ internal sealed partial class TouchCheck : IDisposable
     }
 
     // RenderTargetBitmap requires the native Windows WPF renderer in LibreWPF preview.74.
-    private static void X11ReadRow(int x, int y, uint[] pixels)
+    internal static void X11ReadRow(int x, int y, uint[] pixels)
     {
         var display = XOpenDisplay(0);
         Require(display != 0, "Could not open the X11 display");

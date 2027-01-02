@@ -17,7 +17,7 @@ using Mosaica.Hosting.Skia;
 namespace Mosaica.UI.Wpf.LibreProbe;
 
 /// <summary>Checks the public map control the way an app uses it.</summary>
-internal sealed class ControlCheck(Window window, CancellationToken token)
+internal sealed partial class ControlCheck(Window window, CancellationToken token)
 {
     private const string Namespaces =
         "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:mosaica=\"clr-namespace:Mosaica.UI.Wpf;assembly=Mosaica.UI.Wpf\"";
@@ -37,6 +37,11 @@ internal sealed class ControlCheck(Window window, CancellationToken token)
             case "attribution": await check.Attribution(); break;
             case "layout": await check.Layout(); break;
             case "dispose": await check.Dispose(); break;
+            case "links": await check.Links(); break;
+            case "tabs": await check.Tabs(); break;
+            case "away-changes": await check.ChangesWhileAway(); break;
+            case "away-loading": await check.LeavesWhileLoading(); break;
+            case "away-dispose": await check.DisposesWhileAway(); break;
             default: throw new ArgumentException($"Unknown control check: {scenario}", nameof(scenario));
         }
         Console.WriteLine($"CONTROL PASS {scenario}");
@@ -374,7 +379,8 @@ internal sealed class ControlCheck(Window window, CancellationToken token)
             ["mousemove", ((int)screen.X).ToString(), ((int)screen.Y).ToString()]) { UseShellExecute = false })!;
         await process.WaitForExitAsync(token);
         Require(process.ExitCode == 0, "Mouse move failed.");
-        await Until(() => Mouse.GetPosition(map) == point);
+        // Below a tab header the map may not start on a whole pixel.
+        await Until(() => (Mouse.GetPosition(map) - point).Length < 1.5);
     }
 
     private async Task Until(Func<bool> condition, [CallerLineNumber] int line = 0)

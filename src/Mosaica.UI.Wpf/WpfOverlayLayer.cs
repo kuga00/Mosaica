@@ -48,13 +48,7 @@ internal sealed class WpfOverlayLayer(WpfMap view)
         }
 
         _destination = visible;
-        if (_displayed is { } displayed)
-        {
-            if (displayed.Request.Visible.Metrics != visible.Metrics)
-                Clear();
-            else
-                _visual.RenderTransform = new MatrixTransform(Placement(displayed.Request.Draw, visible));
-        }
+        Place(visible);
 
         var last = _desired;
         if (last is not null && MatchesInputs(last, snapshot)
@@ -68,27 +62,42 @@ internal sealed class WpfOverlayLayer(WpfMap view)
         if (_worker.IsCompleted) _worker = RenderAsync();
     }
 
+    internal void Place(ViewportSnapshot visible)
+    {
+        if (_displayed is not { } displayed) return;
+        if (displayed.Request.Visible.Metrics != visible.Metrics)
+            Clear();
+        else
+            _visual.RenderTransform = new MatrixTransform(Placement(displayed.Request.Draw, visible));
+    }
+
     internal void EndPan(MapSnapshot snapshot)
     {
         if (_desired is { } request && !view.IsClosing && !request.Token.IsCancellationRequested)
             Update(snapshot, MapInputInteraction.SnapshotViewport(snapshot), moving: false, request.Token);
     }
 
+    // The displayed image stays for a map that returns to the screen.
     internal Task Stop()
     {
-        Reset();
+        DropRequests();
         return _worker;
     }
 
     private void Reset()
     {
-        _pending = _desired = null;
-        _destination = null;
-        _lastPresented = _requestSequence;
+        DropRequests();
         Clear();
     }
 
-    private void Clear()
+    private void DropRequests()
+    {
+        _pending = _desired = null;
+        _destination = null;
+        _lastPresented = _requestSequence;
+    }
+
+    internal void Clear()
     {
         if (_displayed is null) return;
         _displayed = null;

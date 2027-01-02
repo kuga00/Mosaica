@@ -24,6 +24,8 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         Margin = new Thickness(4),
         Background = Brushes.White,
         Foreground = Brushes.Black,
+        // A long credit must not run out of a narrow map.
+        TextWrapping = TextWrapping.Wrap,
     };
     private readonly MapInputInteraction _input = new();
     private readonly PanReleaseVelocity _releaseVelocity = new();
@@ -36,6 +38,9 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     private long _pressedAt;
     private GlideRun? _glide;
     private bool _closing;
+    private bool _attached;
+    private bool _followingAttachment;
+    private bool _mustStop;
 
     internal WpfMap(MapCamera camera)
     {
@@ -50,17 +55,21 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         Children.Add(_attribution);
         _model = new MapModel(_adapter, camera, viewport);
         _model.BindOwnedOverlays(_adapter.PrepareOverlays, HitTestDisplayedOverlays);
-        _styleEntry = new(_model, Post, () => IsLoaded && ActualWidth > 0 && ActualHeight > 0,
-            () => _model.StartAsync(), ReportFault);
+        _styleEntry = new(_model, Post, CanStart, () =>
+        {
+            FollowAttachment();
+            return default;
+        }, ReportFault);
         _model.PresentationFaulted += (_, args) => Post(() => ReportFault(args.Exception));
         _model.AdapterApplyFailed += (_, snapshot) => Post(() =>
-            _styleEntry.ReportDrawFailure(snapshot, () => WpfMapAdapter.SameMapInputs(snapshot, Snapshot)));
+            ReportDrawFailure(snapshot, () => WpfMapAdapter.SameMapInputs(snapshot, Snapshot)));
         // The adapter reports camera changes while the model runs. Before that, only the model knows them.
         _model.SnapshotChanged += (_, args) =>
         {
             if (!args.Current.IsRunning) Post(() => Notify(CameraObserved));
         };
-        Loaded += (_, _) => UpdateSize();
+        Loaded += (_, _) => UpdateAttachment();
+        Unloaded += (_, _) => UpdateAttachment();
         SizeChanged += (_, _) => UpdateSize();
     }
 
@@ -103,7 +112,6 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     internal ulong Revision => _model.Snapshot.Revision;
     internal MapSnapshot Snapshot => _model.Snapshot;
     internal MapModel Map => _model;
-    internal string Attribution => _attribution.Text;
 
     internal void SetMapStyle(MapStyle? style)
     {
@@ -143,8 +151,11 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     internal void ReportDraw(MapSnapshot snapshot, IReadOnlyList<MapLoadFailure>? failures, Func<bool> isCurrent) =>
         _styleEntry.ReportDraw(snapshot, failures, isCurrent);
 
-    internal void ReportDrawFailure(MapSnapshot snapshot, Func<bool> isCurrent, IReadOnlyList<MapLoadFailure>? failures = null) =>
-        _styleEntry.ReportDrawFailure(snapshot, isCurrent, failures);
+    internal void ReportDrawFailure(MapSnapshot snapshot, Func<bool> isCurrent, IReadOnlyList<MapLoadFailure>? failures = null)
+    {
+        // The model can still be stopping after the map left the screen.
+        if (_attached) _styleEntry.ReportDrawFailure(snapshot, isCurrent, failures);
+    }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
@@ -160,7 +171,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         var scale = dpi?.DpiScaleX ?? visualScale;
         if (current.Width == ActualWidth && current.Height == ActualHeight && current.DeviceScale == scale)
         {
-            _styleEntry.Resume();
+            Resume();
             return;
         }
 
@@ -174,7 +185,14 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         var viewport = new MapViewport(ActualWidth, ActualHeight, scale);
         if (_model.Snapshot.IsRunning) _adapter.RequestViewport(viewport);
         else _model.SetViewport(viewport);
+        Resume();
+    }
+
+    private void Resume()
+    {
+        if (!_model.Snapshot.IsRunning) _adapter.PlaceStopped(_model.Snapshot);
         _styleEntry.Resume();
+        FollowAttachment();
     }
 
     internal void MoveBitmap(Matrix transform) => _bitmap.RenderTransform = new MatrixTransform(transform);
@@ -204,13 +222,6 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     {
         _mapBackground.Background = brush;
         MapBitmap.InvalidateAndTransform(_mapBackground, Matrix.Identity);
-    }
-
-    internal void SetAttribution(string text)
-    {
-        if (text == _attribution.Text) return;
-        _attribution.Text = text;
-        MapBitmap.InvalidateAndTransform(_attribution, Matrix.Identity);
     }
 
     internal void ReportFrame(MapSnapshot snapshot, bool complete, long sequence)
@@ -425,11 +436,7 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         _closing = true;
         _bitmap.CancelDrawNotification();
         _close = _styleEntry.CloseAsync();
-        InvalidateClicks();
-        StopGlide();
-        CancelTouch(releaseCaptures: true);
-        _input.CancelDoubleClick();
-        if (IsMouseCaptured) ReleaseMouseCapture();
+        EndInput();
         return new(_close);
     }
 }

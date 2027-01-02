@@ -35,6 +35,7 @@ internal sealed partial class WpfMap
     protected override void OnTouchDown(TouchEventArgs e)
     {
         base.OnTouchDown(e);
+        if (LeaveTouchToLink(e.TouchDevice.Id, e.OriginalSource)) return;
         e.Handled = true;
         var device = e.TouchDevice;
         if (_closing || _touchDevices.ContainsKey(device.Id)) return;
@@ -78,6 +79,7 @@ internal sealed partial class WpfMap
     protected override void OnTouchMove(TouchEventArgs e)
     {
         base.OnTouchMove(e);
+        if (_linkTouches.Contains(e.TouchDevice.Id)) return;
         e.Handled = true;
         if (_closing || !OwnsTouch(e.TouchDevice)) return;
 
@@ -90,6 +92,7 @@ internal sealed partial class WpfMap
     protected override void OnTouchUp(TouchEventArgs e)
     {
         base.OnTouchUp(e);
+        if (_linkTouches.Remove(e.TouchDevice.Id)) return;
         e.Handled = true;
         var device = e.TouchDevice;
         if (_closing || !OwnsTouch(device) || _touchBasis is not { } basis) return;

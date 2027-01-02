@@ -37,6 +37,8 @@ internal sealed class MapStyleEntry(
     private bool _closing;
     private Task? _close;
 
+    internal MapStyle? AppliedStyle => _closing ? null : _owned?.Style;
+
     internal void SetStyle(MapStyle? style) => SetRequest(style is null ? null : new(style, null, null));
     internal void SetStyle(Uri? uri, MapStyleLoadOptions? options) =>
         SetRequest(uri is null ? null : new(null, uri, options));

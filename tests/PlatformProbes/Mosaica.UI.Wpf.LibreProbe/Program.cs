@@ -34,6 +34,7 @@ internal static class Program
         var overlayCase = args is ["--overlay-check", var overlay] ? overlay : null;
         var styleCase = args is ["--style-check", var styleScenario] ? styleScenario : null;
         var backgroundCase = args is ["--background-check", var background] ? background : null;
+        var controlCase = args is ["--control-check", var control] ? control : null;
 #if WINDOWS_PROBE
         if (args is ["--check", ..]) return ScreenCheck.Suite(args);
         using var check = args is ["--case", var path, var test] ? new ScreenCheck(path, test) : null;
@@ -42,7 +43,7 @@ internal static class Program
         if (args is ["--check"]) return TouchCheck.RunOverlaySuite();
 #endif
         bool interactive = evidence is null && touchCase is null && overlayCase is null
-            && clickCase is null && backgroundCase is null && styleCase is null;
+            && clickCase is null && backgroundCase is null && styleCase is null && controlCase is null;
         var uri = args switch
         {
             ["--style", var url] => new Uri(url),
@@ -124,6 +125,12 @@ internal static class Program
 
         async Task RunAsync()
         {
+            if (controlCase is not null)
+            {
+                await ControlCheck.RunAsync(window, controlCase, cancellation);
+                if (!closing) window.Close();
+                return;
+            }
             var style = uri is null ? FixtureTiles.Style(client,
                 translucent: touchCase == "partial-fill" || overlayCase is "motion" or "fill-edits"
                     || clickCase == "fill" || backgroundCase == "translucent",

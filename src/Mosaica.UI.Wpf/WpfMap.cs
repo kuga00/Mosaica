@@ -55,25 +55,48 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
         _model.PresentationFaulted += (_, args) => Post(() => ReportFault(args.Exception));
         _model.AdapterApplyFailed += (_, snapshot) => Post(() =>
             _styleEntry.ReportDrawFailure(snapshot, () => WpfMapAdapter.SameMapInputs(snapshot, Snapshot)));
+        // The adapter reports camera changes while the model runs. Before that, only the model knows them.
+        _model.SnapshotChanged += (_, args) =>
+        {
+            if (!args.Current.IsRunning) Post(() => Notify(CameraObserved));
+        };
         Loaded += (_, _) => UpdateSize();
         SizeChanged += (_, _) => UpdateSize();
     }
 
     internal event Action<MapCamera, ulong, long, double, double, bool>? FramePresented;
     internal event Action<Exception>? Faulted;
+    internal event Action? CameraObserved;
+    internal event Action? AttributionPresented;
 
     internal MapCamera Camera
     {
         get => _model.Camera;
-        set
-        {
-            if (_closing) return;
-            StopGlide();
-            CancelTouch();
-            if (_closing) return;
-            _model.SetCamera(value);
-        }
+        set => MoveCamera(value.Center, value.Zoom);
     }
+
+    internal void MoveCamera(LngLat? center = null, double? zoom = null)
+    {
+        if (_closing) return;
+        StopGlide();
+        CancelTouch();
+        if (_closing) return;
+        var current = _model.Camera;
+        _model.SetCamera(new MapCamera(center ?? current.Center, zoom ?? current.Zoom));
+    }
+
+    internal void SetZoomRange(MapZoomRange range)
+    {
+        if (!_closing) _adapter.ZoomRangeInput.Submit(range);
+    }
+
+    internal MapStyle? AppliedStyle => _styleEntry.AppliedStyle;
+    internal AttributionSnapshot? PresentedAttribution { get; private set; }
+    internal bool ShowsAttribution
+    {
+        set => _attribution.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     internal bool IsPanning => _input.IsPanning || _glide is not null || HasTouchInput || _touchFlick.IsGliding;
     internal bool IsClosing => _closing;
     internal bool IsDrawing => _adapter.IsDrawing;
@@ -96,7 +119,26 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
 
     private void Post(Action action) => Dispatcher.InvokeAsync(action, DispatcherPriority.Normal);
 
-    internal void ObserveCamera(MapCamera camera) => _styleEntry.ObserveCamera(camera);
+    internal void ObserveCamera(MapCamera camera)
+    {
+        _styleEntry.ObserveCamera(camera);
+        Notify(CameraObserved);
+    }
+
+    // Property changes run app code. Its failure must not look like a map failure.
+    private void Notify(Action? callback)
+    {
+        if (_closing) return;
+        try { callback?.Invoke(); }
+        catch (Exception error) when (!MapStyle.IsFatal(error)) { ReportFault(error); }
+    }
+
+    internal void PublishAttribution(AttributionSnapshot attribution)
+    {
+        if (_closing) return;
+        PresentedAttribution = attribution;
+        Notify(AttributionPresented);
+    }
 
     internal void ReportDraw(MapSnapshot snapshot, IReadOnlyList<MapLoadFailure>? failures, Func<bool> isCurrent) =>
         _styleEntry.ReportDraw(snapshot, failures, isCurrent);

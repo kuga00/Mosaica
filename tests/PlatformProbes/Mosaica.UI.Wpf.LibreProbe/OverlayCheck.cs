@@ -21,7 +21,8 @@ internal sealed partial class TouchCheck
         var touches = RunProbeCases("touch", ["drag-pinch", "tap", "tap-next", "third", "lost", "deactivated",
             "reentry", "reentry-close", "reentry-touch", "capture-close", "partial-fill", "flick", "press", "wheel", "resize", "dpi", "camera", "close"]);
         var styles = RunProbeCases("style", ["placed", "replace", "retry", "partial", "close", "start-retry", "pan-before-draw"]);
-        return overlays == 0 && clicks == 0 && backgrounds == 0 && touches == 0 && styles == 0 ? 0 : 1;
+        var controls = RunProbeCases("control", ["xaml", "camera", "source", "zoom", "style", "attribution", "layout", "dispose"]);
+        return controls == 0 && overlays == 0 && clicks == 0 && backgrounds == 0 && touches == 0 && styles == 0 ? 0 : 1;
     }
 
     private static int RunProbeCases(string category, string[] scenarios)

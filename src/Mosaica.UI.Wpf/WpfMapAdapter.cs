@@ -13,7 +13,7 @@ using MapFrameInvalidatedEventArgs = Mosaica.Control.MapFrameInvalidatedEventArg
 
 namespace Mosaica.UI.Wpf;
 
-internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInputAdapter, IMapTouchCameraInputAdapter
+internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInputAdapter, IMapTouchCameraInputAdapter, IMapZoomRangeInputAdapter
 {
     private readonly WpfMap _view;
     private readonly Dispatcher _dispatcher;
@@ -61,6 +61,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     public event EventHandler<MapViewportRequestedEventArgs>? ViewportRequested;
     public MapWheelStepInput WheelStepInput { get; } = new();
     public MapTouchCameraInput TouchCameraInput { get; } = new();
+    public MapZoomRangeInput ZoomRangeInput { get; } = new();
     internal bool IsDrawing => Volatile.Read(ref _drawing) != 0;
     internal FrameworkElement OverlayVisual => _overlays.Visual;
     internal void PrepareOverlays(IReadOnlyList<MapOverlay> overlays) => _overlays.Prepare(overlays);
@@ -112,6 +113,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         if (_applied is { } previous && SameMapInputs(previous, snapshot))
         {
             _applied = snapshot;
+            // A move there and back can arrive as one unchanged camera. Properties may still hold the value between.
+            _view.ObserveCamera(snapshot.Camera);
             return;
         }
         ApplyMap(snapshot, viewport, content);
@@ -415,9 +418,12 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _displayedViewport = viewport;
         _view.PresentBitmap(image.Bitmap, transform, image.OpaqueBackground,
             () => _view.ReportDraw(snapshot, image.LoadFailures, () => ReferenceEquals(_visible, image) && IsCurrentDraw()));
-        _view.SetAttribution(string.Join(" · ", snapshot.Attribution.Entries.Select(entry => entry.DisplayText)));
+        var attribution = snapshot.Attribution;
+        _view.SetAttribution(string.Join(" · ", attribution.Entries.Select(entry => entry.DisplayText)));
         if (contentChanged) _overlays.Update(snapshot, viewport, _view.IsPanning, _presentationToken);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
+        // Last, because this can run app code that changes or disposes the map.
+        _view.PublishAttribution(attribution);
 
         bool IsCurrentDraw()
         {

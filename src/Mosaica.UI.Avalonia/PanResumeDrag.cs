@@ -33,12 +33,12 @@ public sealed partial class MapControl
         if (_resumedDrag is not null || _presentationAdapter is not { } adapter
             || _compositionHandler?.PressHold is not { HasMoved: false } hold
             || adapter.SnapshotForTesting is not { IsRunning: true } snapshot
-            || !hold.Basis.SamePreviewInputs(snapshot)) return true;
+            || !hold.Basis.SameMapPreviewInputs(snapshot)) return true;
         var borrowed = hold.BorrowDragPreview(_separatedImageBudget, (drawn, source) =>
         {
             var size = new SizeD(Bounds.Width, Bounds.Height);
             if ((source.InputSnapshot ?? drawn.InputSnapshot ?? drawn.Overlay) is not { } basis
-                || !basis.SamePreviewInputs(snapshot)
+                || !basis.SameMapPreviewInputs(snapshot)
                 || drawn.Position.Zoom != Zoom || drawn.Position.LogicalSize != size
                 || drawn.Position.DeviceScale != GetRenderScaling() || source.Viewport.Camera.Zoom != Zoom
                 || source.Viewport.Metrics.DeviceScale != GetRenderScaling()
@@ -89,8 +89,8 @@ public sealed partial class MapControl
         && new MapViewport(Bounds.Width, Bounds.Height, GetRenderScaling()) == drag.Basis.Viewport;
 
     private bool MatchesResumedStop(ResumedDrag drag, MapSnapshot snapshot) =>
-        snapshot.IsRunning && snapshot.InputOriginSequence == drag.StopInput && snapshot.Camera == drag.StopCamera
-        && drag.Basis.SamePreviewInputs(snapshot);
+        snapshot.IsRunning && drag.Adapter.ResolvedInputOf(snapshot) == drag.StopInput && snapshot.Camera == drag.StopCamera
+        && drag.Basis.SameMapPreviewInputs(snapshot);
 
     private void QueueResumedPanBuffer(ResumedDrag drag)
     {
@@ -152,11 +152,9 @@ public sealed partial class MapControl
         IsResumedDragCurrent(drag) && candidate.Identity.IsComplete
         && drag.Adapter.IsPanBufferCandidate(candidate)
         && drag.Adapter.GetAcquisitionRequest() is { } live && MatchesResumedStop(drag, live.Snapshot)
-        && ReferenceEquals(live.Snapshot, candidate.Snapshot)
         && live.Generation == candidate.Identity.SessionGeneration
         && live.Submission == candidate.Identity.SubmissionRevision
-        && live.Sequence == candidate.Identity.InvalidationSequence
-        && drag.Adapter.IsFrameCurrent(candidate.Identity);
+        && live.Sequence == candidate.Identity.InvalidationSequence;
 
     private void RenderResumedDrag(DrawingContext context, ResumedDrag drag)
     {
@@ -184,7 +182,7 @@ public sealed partial class MapControl
     internal void RetireResumedDragAfterFailedApply(AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot)
     {
         if (_resumedDrag is { } drag && ReferenceEquals(adapter, drag.Adapter)
-            && snapshot.InputOriginSequence == drag.StopInput)
+            && drag.Adapter.ResolvedInputOf(snapshot) == drag.StopInput)
         {
             EndResumedDrag();
             ClearPressPresentationHold();

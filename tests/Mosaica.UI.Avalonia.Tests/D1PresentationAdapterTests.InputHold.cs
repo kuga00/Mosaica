@@ -311,6 +311,60 @@ public sealed partial class D1PresentationAdapterTests
         });
 
     [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("other-camera")]
+    [InlineData("superseded")]
+    [InlineData("failure")]
+    [InlineData("app-camera")]
+    public Task InputHold_AMarkerApplyBeforeTheResultKeepsThePicture(string next) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            await using var f = new HoldFixture();
+            await f.Start();
+            var handler = f.Control.CompositionHandlerForTesting!;
+            await f.Input(new MapCamera(f.Initial.Camera.Center, 1.25));
+            var changed = f.Deferred.Results.Last();
+            var generation = f.Control.CompositionHoldGenerationForTesting;
+            if (next == "other-camera") f.Model.SetCamera(new MapCamera(f.Initial.Camera.Center, 1.5));
+            for (var i = 0; i < 2; i++)
+            {
+                if (i == 0) f.Model.AddOverlay(ContinuationMarker(0)); else f.Model.UpdateOverlay(ContinuationMarker(5));
+                await f.Adapter.ApplyAsync(f.Model.Snapshot, CancellationToken.None);
+                f.Capture!.Submit();
+                Assert.Equal(generation, f.Control.CompositionHoldGenerationForTesting);
+                Assert.True(handler.HasStandIn);
+                Assert.True(f.DrawWhole());
+            }
+
+            if (next == "app-camera")
+            {
+                f.Model.SetCamera(new MapCamera(f.Initial.Camera.Center, 1.5));
+                await f.Adapter.ApplyAsync(f.Model.Snapshot, CancellationToken.None);
+            }
+            else if (next == "superseded") f.Deliver(changed with { Outcome = HostingInputOriginOutcome.Superseded });
+            else if (next == "failure")
+            {
+                f.Adapter.DeliverInputOriginCallbackFailureForTesting(changed.InputSequence);
+                Dispatcher.UIThread.RunJobs();
+            }
+            else f.Deliver(changed);
+            if (next != "changed") Assert.Equal(0, f.Control.CompositionHoldGenerationForTesting);
+            else Assert.Same(f.Model.Snapshot, f.Control.CompositionHoldConfirmedForTesting);
+            if (next == "failure") return; // The formal frame itself still waits for a result.
+            if (next == "app-camera") f.Deliver(changed);
+            await Eventually(() =>
+            {
+                f.Capture!.Submit();
+                f.DrawWhole();
+                Dispatcher.UIThread.RunJobs();
+                return f.Control.CompositionHoldGenerationForTesting == 0
+                    && ReferenceEquals(f.Control.AdapterAcceptedSnapshotForTesting, f.Model.Snapshot)
+                    && f.Control.CompositionPacketForTesting?.Position.Zoom == f.Model.Snapshot.Camera.Zoom;
+            });
+        });
+
+    [Trait("Category", "E2E")]
     [Fact]
     public Task InputHold_RenderBeforeDeliveryPreservesTheFormalReplacement() =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>

@@ -68,7 +68,7 @@ public sealed partial class MapControl
         if (adapter.GetAcquisitionRequest() is not { } request) return;
         // The session issues a frame once per sequence (MultiSourceMapSession
         // AcquireFrame), so acquiring the same key again yields nothing.
-        if (request == _lastWorkerRequest) return;
+        if (request.IsSameFrame(_lastWorkerRequest)) return;
         if (adapter.AllowFrameCandidateAcquisitionForTesting?.Invoke() == false) return;
 
         var work = new FrameAcquisition(adapter, request, new HeldAcquisitionEpoch(_compositionSession, held), Bounds.Size,
@@ -144,10 +144,11 @@ public sealed partial class MapControl
         _heldFrameAcquisition = null;
         UnsubscribeHeldShutdown();
         var result = work.Take();
+        if (result is not null && adapter is not null) result = adapter.RefreshRasterSnapshot(result);
         if (work.Error is { } error) work.Adapter.RecordRenderStageFault(error);
         // Apply may have blocked this request before the session saw it. The
         // same key can be tried again without reissuing a session request.
-        if (work.RejectedBeforeSession && _lastWorkerRequest == work.Request)
+        if (work.RejectedBeforeSession && work.Request.IsSameFrame(_lastWorkerRequest))
             _lastWorkerRequest = null;
         // A notification between adapter validation and session capture can
         // advance N to N+1. Match the issued sequence, not the one at launch.
@@ -161,7 +162,7 @@ public sealed partial class MapControl
         }
         if (result is not null && work.IsValid && ReferenceEquals(adapter, work.Adapter)
             && work.Epoch is HeldAcquisitionEpoch epoch && ReferenceEquals(epoch.Session, _compositionSession)
-            && request is { } latest && ReferenceEquals(work.Request.Snapshot, latest.Snapshot)
+            && request is { } latest && adapter.IsRasterSnapshotCurrent(work.Request.Snapshot)
             && ReferenceEquals(result.Snapshot, latest.Snapshot)
             && (issuedCurrent && latest.Sequence == result.Identity.InvalidationSequence && adapter.IsFrameCurrent(result.Identity)
                 || CanPresentOlderIncompleteFrame(adapter, result))

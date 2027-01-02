@@ -73,9 +73,16 @@ public sealed partial class D1PresentationAdapterTests
                 expected.Canvas.Clear(InjectedSkiaFeature.Sentinel);
                 expected.Canvas.DrawImage(lease.Value.Geometry,
                     new SKRect(0, 0, lease.Value.Geometry.Width, lease.Value.Geometry.Height), rect);
-                // The retained preview already contains the semi-transparent marker;
-                // drawing an overlay again would differ from this single image.
-                Assert.Null(released.Overlay);
+                if (overlay)
+                {
+                    Assert.Same(fixture.Model.Snapshot.Overlays, released.Overlay?.Overlays);
+                    var viewport = new ViewportSnapshot(
+                        new CameraState(expectedCenter, first.Position.Zoom, 0, Insets.Zero), released.Viewport.Metrics);
+                    var snapshot = fixture.Model.Snapshot;
+                    Mosaica.Hosting.Skia.SkiaOverlayRenderer.RenderCompositionOverlay(expected.Canvas,
+                        PresentationPacket.PrepareOverlay(snapshot, viewport)!, snapshot.Overlays, null, null);
+                }
+                else Assert.Null(released.Overlay);
                 using var image = expected.Snapshot();
                 using var pixels = SKBitmap.FromImage(image);
                 Assert.Contains(pixels.Pixels, p => p == InjectedSkiaFeature.Sentinel);
@@ -508,7 +515,7 @@ public sealed partial class D1PresentationAdapterTests
                 const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
                 var mapping = typeof(AvaloniaMapPresentationAdapter).GetField("_drawnMapping", flags)!.GetValue(Adapter);
                 var preview = typeof(AvaloniaMapPresentationAdapter).GetField("_previewDrawnMapping", flags)!.GetValue(Adapter);
-                if (Control.CompositionPacketForTesting!.Overlay is not null)
+                if (Control.CompositionPacketForTesting!.IsFormalFrame)
                 {
                     Assert.NotNull(mapping);
                     var target = (ViewportSnapshot)mapping.GetType().GetProperty("Target", flags)!.GetValue(mapping)!;

@@ -66,7 +66,7 @@ internal sealed class PanPreviewDisplayEligibility(InertiaPresentationHandoff? h
 }
 
 /// <summary>
-/// A raster of the last accepted map and overlays. The control owns one reference;
+/// A raster of the last accepted map. The control owns one reference;
 /// each queued compositor operation owns another, so replacement cannot dispose
 /// pixels before Avalonia has rendered or discarded that operation.
 /// </summary>
@@ -161,27 +161,27 @@ internal sealed class PanPreviewImage : IDisposable
 
     internal static PanPreviewImage Capture(
         AcceptedFrameLifetime lifetime,
-        MapSnapshot? snapshot,
+        MapSnapshot? inputSnapshot,
         FrameTraceContext? traceContext = null,
         PanPreviewDisplayEligibility? displayEligibility = null, Func<bool>? isObsolete = null,
         RetainedImageBudget? sharedBudget = null, RetainedImageBudget.Reservation? reserved = null)
     {
         using var reference = lifetime.TryAcquirePresentationReference()
             ?? throw new InvalidOperationException("The accepted frame was retired before pan capture.");
-        return CaptureCore(reference, snapshot, traceContext, displayEligibility, isObsolete: isObsolete,
+        return CaptureCore(reference, inputSnapshot, traceContext, displayEligibility, isObsolete: isObsolete,
             sharedBudget: sharedBudget, reserved: reserved);
     }
 
     // The caller keeps this reference alive through the entire copy. All images
     // are borrowed; a miss returns before allocating any raster or rendering.
     internal static PanPreviewImage? TryCaptureReady(AcceptedFrameReference reference,
-        MapSnapshot? snapshot, FrameTraceContext? traceContext = null)
+        MapSnapshot? inputSnapshot, FrameTraceContext? traceContext = null)
     {
         if (!reference.TryGetReadyImages(out var geometry, out var labels)) return null;
-        return CaptureCore(reference, snapshot, traceContext, null, geometry, labels);
+        return CaptureCore(reference, inputSnapshot, traceContext, null, geometry, labels);
     }
 
-    private static PanPreviewImage CaptureCore(AcceptedFrameReference reference, MapSnapshot? snapshot,
+    private static PanPreviewImage CaptureCore(AcceptedFrameReference reference, MapSnapshot? inputSnapshot,
         FrameTraceContext? traceContext, PanPreviewDisplayEligibility? displayEligibility,
         SKImage? readyGeometry = null, SKImage? readyLabels = null, Func<bool>? isObsolete = null,
         RetainedImageBudget? sharedBudget = null, RetainedImageBudget.Reservation? reserved = null)
@@ -229,15 +229,6 @@ internal sealed class PanPreviewImage : IDisposable
             // Preserve the single-image mapping: the owned raster includes the
             // ceil physical extent, unlike the pair's raw-physical crop contract.
             raster.Canvas.DrawImage(reference.GetBufferedImage(isObsolete), destination);
-        using var surface = SkiaRenderSurface.Borrow(
-            raster.Canvas,
-            size,
-            new PhysicalPoint(0, 0),
-            canvasHasDeviceScale: true);
-        if (snapshot is { Overlays.Count: > 0 })
-        {
-            SkiaOverlayRenderer.RenderAtViewport(surface, viewport, snapshot);
-        }
         raster.Canvas.Flush();
         result = raster.Snapshot();
         }
@@ -247,7 +238,7 @@ internal sealed class PanPreviewImage : IDisposable
             viewport,
             traceContext,
             displayEligibility,
-            imageReservation: reservation, inputSnapshot: snapshot);
+            imageReservation: reservation, inputSnapshot: inputSnapshot);
         result = null;
         reservation = null;
         return preview;
@@ -476,6 +467,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
     private readonly PanPreviewDisplayEligibility? _motionEligibility;
     private readonly Action? _recordInertiaDrawn;
     private readonly Action<SKCanvas, SizeD>? _inertiaBackground;
+    private readonly Action<SKCanvas>? _drawOverlay;
     private Action? _drawSucceeded;
     private readonly FrameTraceContext? _traceContext;
     private readonly Action<FrameTraceRecord>? _trace;
@@ -496,7 +488,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         ReadyPreviewDisplay? display = null,
         PreviewRenderMapping? mapping = null,
         PanPreviewDisplayEligibility? motionEligibility = null, Action? recordInertiaDrawn = null,
-        Action<SKCanvas, SizeD>? inertiaBackground = null)
+        Action<SKCanvas, SizeD>? inertiaBackground = null, Action<SKCanvas>? drawOverlay = null)
     {
         _preview = preview ?? throw new ArgumentNullException(nameof(preview));
         if (!preview.TryAcquire()) throw new ObjectDisposedException(nameof(preview));
@@ -508,6 +500,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
         _motionEligibility = motionEligibility;
         _recordInertiaDrawn = recordInertiaDrawn;
         _inertiaBackground = inertiaBackground;
+        _drawOverlay = drawOverlay;
         _drawSucceeded = mapping?.DrawSucceeded;
         Bounds = new Rect(0, 0, visibleSize.Width, visibleSize.Height);
     }
@@ -601,6 +594,7 @@ internal sealed class PanPreviewDrawOperation : ICustomDrawOperation
                         (float)imageRect.Y,
                         (float)imageRect.Width,
                         (float)imageRect.Height));
+                _drawOverlay?.Invoke(canvas);
                 _recordInertiaDrawn?.Invoke();
             });
         }

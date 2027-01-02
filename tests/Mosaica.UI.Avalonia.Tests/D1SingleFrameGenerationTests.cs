@@ -186,6 +186,7 @@ public sealed partial class D1PresentationAdapterTests
     [Theory]
     [InlineData("reapply")]
     [InlineData("noop")]
+    [InlineData("overlay")]
     public Task B2_TemporaryCapacityKeepsConsumedCandidateAndResumesAfterRelease(string notification) => Stage1AcceptanceTests.RunOnUiThread(async () =>
     {
         var control = new MapControl();
@@ -216,6 +217,11 @@ public sealed partial class D1PresentationAdapterTests
             for (var i = 0; i < 3; i++) { control.InvalidateVisual(); using var image = window.CaptureRenderedFrame(); }
             Assert.Same(waiting, waitingField.GetValue(control));
             if (notification == "reapply") await adapter.ApplyAsync(model.Snapshot, CancellationToken.None);
+            else if (notification == "overlay")
+            {
+                model.UpdateOverlay(new MapMarker("single", new LngLat(70, 0), new MapOverlayColor(0, 255, 0, 255)));
+                await Eventually(() => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+            }
             else
             {
                 var result = new TaskCompletionSource<HostingInputOriginResult>(TaskCreationOptions.RunContinuationsAsynchronously);

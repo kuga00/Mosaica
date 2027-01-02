@@ -69,7 +69,7 @@ public sealed partial class MapControl
         && ReferenceEquals(_presentationAdapter, work.Adapter) && Bounds.Size == work.Bounds
         && GetRenderScaling() == work.Scale && work.IsValid
         && ReferenceEquals(work.TemporaryEpoch, _panInteractionEpoch)
-        && work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity)
+        && work.Adapter.IsSeparatedRasterCurrent(work.Candidate.Identity)
         && work.Adapter.IsFrameCurrentForPreview(work.Candidate.Identity, work.Candidate.Frame.Viewport.Camera);
 
     private void QueueTemporaryPreview(AdapterFrameCandidate candidate)
@@ -80,10 +80,10 @@ public sealed partial class MapControl
             DiscardPreviewPixels();
         var id = candidate.Identity;
         bool Same(AdapterFrameIdentity other) => id.SessionGeneration == other.SessionGeneration
-            && id.SubmissionRevision == other.SubmissionRevision && id.SnapshotRevision == other.SnapshotRevision
+            && id.SubmissionRevision == other.SubmissionRevision
             && id.InvalidationSequence == other.InvalidationSequence;
         if (_presentationAdapter is not { } adapter || id.Richness <= 0
-            || !adapter.IsSeparatedFrameCurrent(id) || !adapter.IsFrameCurrentForPreview(id, candidate.Frame.Viewport.Camera)
+            || !adapter.IsSeparatedRasterCurrent(id) || !adapter.IsFrameCurrentForPreview(id, candidate.Frame.Viewport.Camera)
             || (_temporaryWork is { IsValid: true } active && Same(active.Candidate.Identity))
             || (_waitingTemporary is { } pending && Same(pending.Candidate.Identity))
             || (_panPreviewCandidateIdentity is { } shown && Same(shown)))

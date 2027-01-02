@@ -102,6 +102,132 @@ public sealed class MapOverlayClickTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public Task WheelKeepsPreviewAndAcquisitionAcrossRapidMarkerUpdates(bool updateDuringPreparation) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 2 };
+            var window = WindowFor(map);
+            var model = map.Map;
+            var acquired = new TaskCompletionSource<MultiSourceMapFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            try
+            {
+                model.AddOverlay(Pin("old"));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.CompositionHandlerForTesting?.WheelOverlayBasis is not null);
+                var adapter = map.StyleEntryAdapterForTesting!;
+                var initial = map.AdapterFrameLifetimeForTesting;
+                if (updateDuringPreparation)
+                    map.BeforeWheelEarlyImageSendForTesting = () =>
+                    {
+                        map.BeforeWheelEarlyImageSendForTesting = null;
+                        model.ReplaceOverlays([Pin("during-prepare")]);
+                    };
+                void HoldCandidate(MultiSourceMapFrame frame)
+                {
+                    if (frame.IsComplete && frame.Viewport.Camera.Zoom > 2 && acquired.TrySetResult(frame)
+                        && !release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                }
+                map.WheelCandidateBuiltForTesting = HoldCandidate;
+                map.OrdinaryCandidateBuiltForTesting = candidate => HoldCandidate(candidate.Frame);
+                Assert.True(map.ApplyWheelForTesting(1, new Point(170, 120)));
+                await Pump(window, () => map.CompositionPacketForTesting is { WheelOverlay: not null } && acquired.Task.IsCompleted);
+                for (var step = 0; step < 4; step++)
+                {
+                    model.ReplaceOverlays([Pin($"live-{step}")]);
+                    await Pump(window, () => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                    using var capture = window.CaptureRenderedFrame();
+                    Assert.NotNull(map.CompositionPacketForTesting?.WheelOverlay);
+                    Assert.Same(model.Snapshot.Overlays, map.CompositionPacketForTesting!.Overlay!.Overlays);
+                    Assert.Same(initial, map.AdapterFrameLifetimeForTesting);
+                }
+                release.Set();
+                await Pump(window, () => ReferenceEquals(map.AdapterFrameLifetimeForTesting?.Frame, acquired.Task.Result)
+                    && ReferenceEquals(map.CompositionPacketForTesting?.Overlay, model.Snapshot));
+            }
+            finally { release.Set(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    [InlineData(4, false, true)]
+    [InlineData(4, true, true)]
+    [InlineData(1, false, false, true)]
+    [InlineData(4, true, true, true)]
+    public Task ContinuousMarkerUpdatesNeverReturnWheelPreviewToAnEarlierZoom(int wheels, bool beforeApply,
+        bool clears = false, bool startsEmpty = false) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl { Zoom = 2 };
+            var window = WindowFor(map);
+            var model = map.Map;
+            using var release = new ManualResetEventSlim();
+            try
+            {
+                if (!startsEmpty) model.AddOverlay(Pin("old"));
+                window.Show();
+                map.SetMapStyle(MapStyle.Parse(Background));
+                await Pump(window, () => map.CompositionHandlerForTesting?.HitEvidence is not null
+                    && map.AdapterFrameLifetimeForTesting?.HasReadyImages == true);
+                var initial = map.AdapterFrameLifetimeForTesting;
+                void HoldCandidate(MultiSourceMapFrame frame)
+                {
+                    if (frame.Viewport.Camera.Zoom > 2 && !release.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException();
+                }
+                map.WheelCandidateBuiltForTesting = HoldCandidate;
+                map.OrdinaryCandidateBuiltForTesting = candidate => HoldCandidate(candidate.Frame);
+                var step = 0;
+                var displayed = 2d;
+                var history = new List<string>();
+                async Task UpdateAndDraw()
+                {
+                    model.ReplaceOverlays(clears && step % 2 == 0 ? [] : [Pin($"live-{step}")]);
+                    step++;
+                    // Vary whether the next update arrives before or after this one is applied.
+                    if (step % 3 != 0) await Task.Delay(step % 2 == 0 ? 1 : 16);
+                    using var capture = window.CaptureRenderedFrame();
+                    var packet = map.CompositionPacketForTesting;
+                    history.Add($"{step}:{packet?.Viewport.Camera.Zoom}:{packet?.WheelOverlay?.Input}");
+                    Assert.NotNull(packet);
+                    Assert.True(packet.Viewport.Camera.Zoom >= displayed, string.Join(" ", history));
+                    displayed = packet.Viewport.Camera.Zoom;
+                    if (packet.WheelOverlay is { } placement)
+                    {
+                        // The pin at (0, 0) starts at the centre and has to stay on its place on the scaled map.
+                        var expected = new ScreenProjector(packet.Viewport).Project(
+                            new RenderInputPoint.World(WebMercator.Project(default)));
+                        Assert.Equal(expected.X, 200 * placement.ScaleX + placement.X, 2);
+                        Assert.Equal(expected.Y, 150 * placement.ScaleY + placement.Y, 2);
+                    }
+                }
+                for (var wheel = 0; wheel < wheels; wheel++)
+                {
+                    for (var i = 0; i < 3 && !(startsEmpty && wheel == 0); i++) await UpdateAndDraw();
+                    Assert.True(map.ApplyWheelForTesting(1, new Point(170, 120)));
+                    // Replaces the queued wheel snapshot before the adapter can apply it.
+                    if (beforeApply) model.ReplaceOverlays([Pin($"queued-{wheel}")]);
+                }
+                for (var i = 0; i < 15; i++) await UpdateAndDraw();
+                Assert.True(displayed == model.Camera.Zoom, $"{displayed} != {model.Camera.Zoom}: {string.Join(" ", history)}");
+                Assert.Same(initial, map.AdapterFrameLifetimeForTesting);
+                release.Set();
+                await Pump(window, () => map.AdapterFrameLifetimeForTesting is { } shown && !ReferenceEquals(shown, initial)
+                    && map.CompositionPacketForTesting is { IsFormalFrame: true } packet
+                    && packet.Viewport.Camera.Zoom == model.Camera.Zoom
+                    && ReferenceEquals(packet.Overlay?.Overlays, model.Snapshot.Overlays));
+            }
+            finally { release.Set(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public Task WheelPreviewPreservesQueuedClickBeforeAndAfterDraw(bool drawPreview) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {

@@ -1432,8 +1432,13 @@ public sealed partial class D1PresentationAdapterTests
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
             await using var f = await InertiaFixture.Create();
-            f.ReleaseFast();
-            f.Clock.Step(100);
+            if (boundary == "overlay")
+            {
+                f.Model.AddOverlay(ContinuationMarker(-18));
+                await Eventually(() => f.Render() && f.Control.AdapterAcceptedSnapshotForTesting?.Overlays.Count == 1);
+            }
+            f.ReleaseFast(boundary == "overlay" ? 8 : 26);
+            f.Clock.Step(boundary == "overlay" ? 40 : 100);
             f.Render();
             var packet = Assert.IsType<PresentationPacket>(f.Control.CompositionPacketForTesting);
             Assert.NotNull(packet.DrawEligibility);
@@ -1452,11 +1457,30 @@ public sealed partial class D1PresentationAdapterTests
                     {
                         "viewport" => f.Model.SetViewport(new(315, 320, 1)),
                         "dpi" => f.Model.SetViewport(new(320, 320, 1.5)),
-                        "overlay" => f.Model.AddOverlay(new MapMarker("changed", new LngLat(0, 0), new(0, 0, 0, 255))),
+                        "overlay" => f.Model.UpdateOverlay(ContinuationMarker(0)),
                         _ => f.Model.SetContent(CreatePixelContent("changed", "#00ff00", "new").Content),
                     };
                     await Eventually(() => f.Adapter.AcceptedRevision == rev);
                     break;
+            }
+            if (boundary == "overlay")
+            {
+                Assert.True(packet.DrawEligibility!.IsEligible);
+                using var before = DrawComposition(f);
+                var old = BluePixels(before);
+                Assert.True(old.Count > 0);
+                f.RenderWithoutDrawing();
+                var next = f.Control.CompositionPacketForTesting!;
+                Assert.Same(packet.Images, next.Images);
+                using var after = DrawComposition(f);
+                var marker = BluePixels(after);
+                var position = new ScreenProjector(next.Viewport).Project(
+                    new RenderInputPoint.World(WebMercator.Project(default)));
+                Assert.InRange(marker.Count, old.Count * 0.98, old.Count * 1.02);
+                Assert.NotEqual(SKColors.Blue, after.GetPixel((int)Math.Round(old.X), (int)Math.Round(old.Y)));
+                Assert.InRange(marker.X + 0.5, position.X - 1, position.X + 1);
+                Assert.InRange(marker.Y + 0.5, position.Y - 1, position.Y + 1);
+                return;
             }
             Assert.False(packet.DrawEligibility!.IsEligible);
             using var fresh = new InjectedSkiaFeature(320, 320, 1);

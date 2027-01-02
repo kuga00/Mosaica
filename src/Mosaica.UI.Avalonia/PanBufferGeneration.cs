@@ -127,7 +127,7 @@ public sealed partial class MapControl
     private bool ProgressEligible(AdapterFrameCandidate candidate) =>
         !_disposed && this.IsAttachedToVisualTree() && !_isPanning && _panReleaseSnapshot is null
         && _presentationMode == MapPresentationMode.AdapterLive
-        && _presentationAdapter?.IsSeparatedFrameCurrent(candidate.Identity) == true
+        && _presentationAdapter?.IsSeparatedRasterCurrent(candidate.Identity) == true
         && _panPreviewImage is { IsDisplayEligible: true } preview
         && PanPreviewMatches(candidate.Frame.Viewport)
         && PanPreviewPolicy.CanCompositeProgress((_panPreviewRetainedBase ?? preview).Viewport, candidate.Frame.Viewport);
@@ -364,7 +364,7 @@ public sealed partial class MapControl
         if (work.Error is not null || !work.IsValid || _disposed || _isPanning || _panReleaseSnapshot is not null
             || !this.IsAttachedToVisualTree() || _presentationMode != MapPresentationMode.AdapterLive
             || !ReferenceEquals(_presentationAdapter, work.Adapter) || !ReferenceEquals(progress.Epoch, _panInteractionEpoch)
-            || !work.Adapter.IsSeparatedFrameCurrent(work.Candidate.Identity)
+            || !work.Adapter.IsSeparatedRasterCurrent(work.Candidate.Identity)
             || Bounds.Size != work.Bounds || GetRenderScaling() != work.Scale || Zoom != progress.Output.Camera.Zoom
             || current?.Camera != progress.RequestCamera || current.Viewport != progress.RequestViewport
             || (_panPreviewVisualCenter ?? progress.RequestCamera.Center) != progress.VisualCenter
@@ -417,7 +417,7 @@ public sealed partial class MapControl
                 && viewport.Camera.BearingDegrees == 0 && viewport.Camera.PaddingLogical == Insets.Zero
                 && (work.Resumed is { } current
                     ? IsResumedBufferCurrent(current, candidate)
-                    : work.Adapter.IsFrameCurrent(candidate.Identity));
+                    : work.Adapter.IsPanRasterCurrent(candidate));
             if (work.Error is { } error)
             {
                 if (trace is { } failedTrace)
@@ -431,7 +431,7 @@ public sealed partial class MapControl
                         // A deferred drag still needs a current basis to submit the next
                         // center. Offscreen pixels are never presented by RenderPanPreview.
                         || (_panPreviewCandidateIdentity is not null && _pendingPanCenter is not null
-                            && work.Adapter.IsSeparatedFrameCurrent(candidate.Identity))), replacement =>
+                            && work.Adapter.IsSeparatedRasterCurrent(candidate.Identity))), replacement =>
                 {
                     previous = _panPreviewImage;
                     SetPanPreviewImage(replacement);

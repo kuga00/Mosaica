@@ -773,6 +773,164 @@ public sealed class MapLoadNotificationTests(Xunit.Abstractions.ITestOutputHelpe
 
     [Trait("Category", "E2E")]
     [Theory]
+    [InlineData("initial")]
+    [InlineData("style")]
+    [InlineData("resize")]
+    [InlineData("dpi")]
+    [InlineData("drawn")]
+    [InlineData("drawn-then-failed")]
+    public Task ComposedLoadKeepsGeneratedFrameAndLatestOverlay(string change) =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var map = new MapControl();
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            var ready = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            var messages = new List<PresentationMessage>();
+            try
+            {
+                window.Show();
+                var model = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                if (change is not ("initial" or "drawn" or "drawn-then-failed"))
+                {
+                    map.SetMapStyle(MapStyle.Parse(Background));
+                    await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                }
+
+                map.BeforeSingleGenerationForTesting = Block;
+                map.BeforeSeparatedGenerationForTesting = Block;
+                void Block(AcceptedFrameLifetime lifetime)
+                {
+                    if (ready.TrySetResult(lifetime) && !release.Wait(TimeSpan.FromSeconds(20)))
+                        throw new TimeoutException("The test did not release frame generation.");
+                }
+
+                map.PresentationMessageSinkForTesting = messages.Add;
+                var expectedLoads = change is "initial" or "drawn" or "drawn-then-failed" ? 1 : change == "style" ? 2 : 1;
+                if (change is "initial" or "style" or "drawn" or "drawn-then-failed")
+                    map.SetMapStyle(MapStyle.Parse(Background.Replace("#123456", "#000000")));
+                else if (change == "resize") window.Width += 32;
+                else
+                {
+                    window.SetRenderScaling(1.5);
+                    map.InvalidateVisual();
+                }
+                await Pump(window, () => ready.Task.IsCompleted);
+                for (var i = 1; i <= 4; i++)
+                {
+                    model.ReplaceOverlays([new MapMarker("live", new LngLat(i, 0), new MapOverlayColor(0, 255, 0, 128), 20)]);
+                    await Pump(window, () => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                }
+
+                release.Set();
+                await Pump(window, () => ReferenceEquals(map.AdapterFrameLifetimeForTesting, ready.Task.Result)
+                    && map.CompositionPacketForTesting is { IsFormalFrame: true } packet
+                    && ReferenceEquals(packet.Overlay, model.Snapshot));
+                Assert.Equal(expectedLoads - (change is "initial" or "style" or "drawn" or "drawn-then-failed" ? 1 : 0),
+                    notifications.Count(state => state == MapLoadState.Loaded));
+
+                if (change is "drawn" or "drawn-then-failed")
+                {
+                    var compositor = map.CompositionHandlerForTesting!;
+                    foreach (var message in messages) compositor.Apply(message);
+                    var posted = new List<Action>();
+                    compositor.PostForTesting = posted.Add;
+                    try
+                    {
+                        using var drawn = SKSurface.Create(new SKImageInfo(400, 300))!;
+                        Assert.True(compositor.Render(drawn.Canvas));
+                        model.ReplaceOverlays([new MapMarker("live", default, new MapOverlayColor(0, 255, 0, 128), 20)]);
+                        await Pump(window, () => ReferenceEquals(map.CompositionPacketForTesting?.Overlay, model.Snapshot));
+                        if (change == "drawn-then-failed")
+                        {
+                            foreach (var message in messages.Where(message => message.Stamp.Revision > compositor.LastWholeDrawStamp?.Revision))
+                                compositor.Apply(message);
+                            var renderer = PresentationRenderer.AfterMapForTesting;
+                            try
+                            {
+                                PresentationRenderer.AfterMapForTesting = () => throw new InvalidOperationException("marker redraw");
+                                Assert.Throws<InvalidOperationException>(() => compositor.Render(drawn.Canvas));
+                            }
+                            finally { PresentationRenderer.AfterMapForTesting = renderer; }
+                        }
+                        foreach (var callback in posted) callback();
+                        await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                        Assert.Single(notifications, state => state == MapLoadState.Loaded);
+                        return;
+                    }
+                    finally { compositor.PostForTesting = null; }
+                }
+
+                model.ReplaceOverlays([new MapMarker("live", default, new MapOverlayColor(0, 255, 0, 128), 20)]);
+                await Pump(window, () => ReferenceEquals(map.CompositionPacketForTesting?.Overlay, model.Snapshot));
+                var handler = Assert.IsType<PresentationHandler>(map.CompositionHandlerForTesting);
+                foreach (var message in messages) handler.Apply(message);
+                var size = map.CompositionPacketForTesting!.Position.LogicalSize;
+                using var surface = SKSurface.Create(new SKImageInfo((int)size.Width, (int)size.Height))!;
+                Assert.True(handler.Render(surface.Canvas));
+                using var image = surface.Snapshot();
+                using var pixels = SKBitmap.FromImage(image);
+                var center = pixels.GetPixel(pixels.Width / 2, pixels.Height / 2);
+                var singlePass = change is "initial" or "style" or "drawn" or "drawn-then-failed" ? 128 : 145;
+                Assert.InRange(center.Green - center.Red, singlePass - 2, singlePass + 2);
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                Assert.Equal(expectedLoads, notifications.Count(state => state == MapLoadState.Loaded));
+            }
+            finally { release.Set(); map.PresentationMessageSinkForTesting = null; window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Fact]
+    public Task ComposedLoadShowsIncompleteTilesDuringOverlayUpdates() =>
+        Stage1AcceptanceTests.RunOnUiThread(async () =>
+        {
+            var tiles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int requests = 0;
+            using var client = new HttpClient(new Handler(async (_, token) =>
+            {
+                if (Interlocked.Increment(ref requests) == 1)
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CenterPointTile) };
+                await tiles.Task.WaitAsync(token);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }));
+            var map = new MapControl { Zoom = 3 };
+            var window = TestWindow(map);
+            var notifications = Observe(map);
+            var partial = new TaskCompletionSource<AcceptedFrameLifetime>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            map.BeforeSingleGenerationForTesting = lifetime =>
+            {
+                if (!lifetime.Frame.IsComplete && lifetime.Frame.Items.Count > 0 && partial.TrySetResult(lifetime)
+                    && !release.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException();
+            };
+            try
+            {
+                window.Show();
+                var model = map.Map;
+                var adapter = Assert.IsType<AvaloniaMapPresentationAdapter>(map.StyleEntryAdapterForTesting);
+                map.SetMapStyle(MapStyle.Parse(VectorStyle(TileSource, true), options: new() { HttpClient = client }));
+                await Pump(window, () => partial.Task.IsCompleted);
+                for (var i = 0; i < 4; i++)
+                {
+                    model.ReplaceOverlays([new MapMarker("partial", new LngLat(i, 0), new MapOverlayColor(0, 255, 0, 255))]);
+                    await Pump(window, () => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                }
+                release.Set();
+                await Pump(window, () => ReferenceEquals(map.AdapterFrameLifetimeForTesting, partial.Task.Result)
+                    && ReferenceEquals(map.CompositionPacketForTesting?.Overlay, model.Snapshot));
+                Assert.Equal(MapLoadState.Loading, model.LoadState);
+                Assert.DoesNotContain(MapLoadState.Loaded, notifications);
+                tiles.TrySetResult();
+                await Pump(window, () => model.LoadState == MapLoadState.Loaded);
+                Assert.Single(notifications, state => state == MapLoadState.Loaded);
+            }
+            finally { release.Set(); tiles.TrySetResult(); window.Close(); await map.DisposeAsync(); }
+        });
+
+    [Trait("Category", "E2E")]
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

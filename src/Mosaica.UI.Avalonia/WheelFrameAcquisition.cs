@@ -16,7 +16,7 @@ public sealed partial class MapControl
         internal object Session { get; } = session;
         internal ulong Input { get; } = input;
         internal MapSnapshot Snapshot { get; } = snapshot;
-        internal PresentationPacket Packet { get; } = packet;
+        internal PresentationPacket Packet { get; set; } = packet;
         internal bool RetainsOverlay { get; } = retainsOverlay;
         internal AvaloniaMapPresentationAdapter.AcquisitionRequest? LastRequest { get; set; }
         internal bool Retried { get; set; }
@@ -53,20 +53,20 @@ public sealed partial class MapControl
     {
         if (!ReferenceEquals(_wheelAcquisitionTarget?.Snapshot, snapshot))
             InvalidateWheelFrameAcquisition(keepRetainedOverlay: _retainedOverlayWheel is { } retained
-                && snapshot.InputOriginSequence == retained.Input && MatchesRetainedOverlaySnapshot(retained, snapshot));
+                && AppliesRetainedOverlayWheel(retained, snapshot) && MatchesRetainedOverlaySnapshot(retained, snapshot));
     }
 
     private static bool MatchesRetainedOverlaySnapshot(RetainedOverlayWheel retained, MapSnapshot snapshot) =>
-        snapshot.IsRunning && ReferenceEquals(retained.Before.Content, snapshot.Content)
-        && ReferenceEquals(retained.Before.Overlays, snapshot.Overlays)
-        && retained.Before.Viewport == snapshot.Viewport
-        && retained.Before.VisibleSourceIds.SequenceEqual(snapshot.VisibleSourceIds);
+        snapshot.IsRunning && retained.Before.SameMapPreviewInputs(snapshot);
+
+    private static bool AppliesRetainedOverlayWheel(RetainedOverlayWheel retained, MapSnapshot snapshot) =>
+        retained.Adapter.InputSequenceForTesting == retained.Input && retained.Adapter.AppliesCurrentImageInput(snapshot);
 
     private bool TryGetRetainedOverlayWheel(out RetainedOverlayWheel retained, out MapSnapshot snapshot)
     {
         if (_retainedOverlayWheel is { } hold
             && hold.Adapter.SnapshotForTesting is { } current
-            && (ReferenceEquals(current, hold.Before) || current.InputOriginSequence == hold.Input)
+            && (current.SameMapPosition(hold.Before) || AppliesRetainedOverlayWheel(hold, current))
             && MatchesRetainedOverlaySnapshot(hold, current)
             && !_disposed && this.IsAttachedToVisualTree() && !_isPanning && !_panFinalFramePending
             && _panPreviewImage is null && HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting
@@ -95,7 +95,7 @@ public sealed partial class MapControl
         if (_wheelAcquisitionTarget is { } preview && IsCurrentWheelAcquisitionTarget(preview)) return true;
         if (!TryGetRetainedOverlayWheel(out hold, out snapshot)) return false;
         if (hold.Adapter.GetAcquisitionRequest() is { } request && ReferenceEquals(request.Snapshot, snapshot)
-            && snapshot.InputOriginSequence == hold.Input)
+            && AppliesRetainedOverlayWheel(hold, snapshot))
         {
             _wheelAcquisitionTarget = new(hold.Adapter, hold.Session, hold.Input, snapshot, hold.Packet, retainsOverlay: true);
             return true;
@@ -108,7 +108,7 @@ public sealed partial class MapControl
         && !_disposed && this.IsAttachedToVisualTree() && !_isPanning && !_panFinalFramePending
         && _panPreviewImage is null && HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting
         && IsCurrentWheelInput(target.Session, target.Adapter, target.Snapshot, target.Input)
-        && ReferenceEquals(target.Adapter.SnapshotForTesting, target.Snapshot)
+        && target.Adapter.IsRasterSnapshotCurrent(target.Snapshot)
         && MatchesWheelPresentation(target.Packet) && !target.Packet.Images.IsClosed
         && target.Packet.Position.LogicalSize == new SizeD(Bounds.Width, Bounds.Height)
         && target.Packet.Position.DeviceScale == GetRenderScaling();
@@ -140,7 +140,7 @@ public sealed partial class MapControl
         if (_wheelAcquisitionTarget is not { } target || !IsCurrentWheelAcquisitionTarget(target)) return true;
         using var lease = target.Packet.Images.TryAcquire();
         if (lease is null || lease.Value.Scene is not null || !IsCurrentWheelAcquisitionTarget(target)) return false;
-        if (target.Adapter.GetAcquisitionRequest() is not { } request || !ReferenceEquals(request.Snapshot, target.Snapshot))
+        if (target.Adapter.GetAcquisitionRequest() is not { } request || !target.Adapter.IsRasterSnapshotCurrent(target.Snapshot))
         {
             if (!target.RetainsOverlay || target.Adapter.IsRetainedOverlayWheelApplyPending(target.Input)) return true;
             _retainedOverlayWheel = null;
@@ -221,9 +221,10 @@ public sealed partial class MapControl
             }
         }
         var result = work.Take();
+        if (result is not null) result = work.Adapter.RefreshRasterSnapshot(result);
         if (current && work.Error is null && request is { } latest && result is not null
             && latest.Generation == work.Request.Generation && latest.Submission == work.Request.Submission
-            && ReferenceEquals(latest.Snapshot, work.Request.Snapshot)
+            && work.Adapter.IsRasterSnapshotCurrent(work.Request.Snapshot)
             && ReferenceEquals(latest.Snapshot, result.Snapshot)
             && latest.Sequence == result.Identity.InvalidationSequence
             && work.Adapter.IsSeparatedFrameCurrent(result.Identity)
@@ -311,7 +312,7 @@ public sealed partial class MapControl
         if (_disposed || !this.IsAttachedToVisualTree() || !ReferenceEquals(_presentationAdapter, adapter)
             || !ReferenceEquals(_compositionSession, target.Session) || !adapter.IsInputEnabled
             || Bounds.Size != work.Bounds || GetRenderScaling() != work.Scale
-            || !ReferenceEquals(adapter.SnapshotForTesting, target.Snapshot))
+            || !adapter.IsRasterSnapshotCurrent(target.Snapshot))
         {
             _discardedWheelRequest = null;
             return false;

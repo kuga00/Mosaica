@@ -24,6 +24,9 @@ public sealed partial class MapControl
         internal MapCamera? InheritedCamera { get; set; }
         internal MapViewport? InheritedViewport { get; set; }
         internal MapSnapshot? Confirmed { get; set; }
+        // A marker update applied before this input's result arrived.
+        internal MapSnapshot? AwaitingResult { get; set; }
+        internal bool ResultUnavailable { get; set; }
         internal bool Resent { get; set; }
         internal AvaloniaMapPresentationAdapter.AcquisitionRequest? Retried { get; set; }
         // Whether the compositor can hold anything for this generation once it
@@ -123,6 +126,15 @@ public sealed partial class MapControl
             ConfirmCompositionHold(hold, applied);
     }
 
+    // No usable result will arrive. A result that already resolved the input wins.
+    internal void OnHoldInputUnresolved(AvaloniaMapPresentationAdapter adapter, ulong sequence)
+    {
+        if (_compositionHold is not { RequiredRevision: null } hold || !IsCurrentHold(hold, adapter)
+            || hold.Input != sequence) return;
+        hold.ResultUnavailable = true;
+        if (hold.AwaitingResult is not null) EndCompositionHold();
+    }
+
     // Called at the end of every successful current Apply, with or without an
     // input origin, so a hold never waits for a snapshot that was merged away.
     internal void OnHoldApplyCompleted(AvaloniaMapPresentationAdapter adapter, MapSnapshot snapshot)
@@ -133,6 +145,33 @@ public sealed partial class MapControl
         // state always reaches the screen. It may briefly show no map.
         if (snapshot.InputOriginSequence is null)
         {
+            if (hold.Confirmed is { } confirmed && confirmed.SameMapPosition(snapshot)
+                && !ReferenceEquals(confirmed.Overlays, snapshot.Overlays))
+            {
+                hold.Confirmed = snapshot;
+                hold.Resent = false;
+                TrySendInertiaWheelPreview(adapter, snapshot, hold.Input);
+                TryAdvanceCompositionHold(hold);
+                return;
+            }
+            if (hold.RequiredRevision is { } revision && snapshot.Revision >= revision
+                && snapshot.Camera == hold.InheritedCamera && snapshot.Viewport == hold.InheritedViewport
+                && hold.Target is { } target && target.Basis.SameMapPreviewInputs(snapshot)
+                && !ReferenceEquals(target.Basis.Overlays, snapshot.Overlays))
+            {
+                ConfirmCompositionHold(hold, snapshot);
+                return;
+            }
+            // The result says whether this is still the input's map. Keep the
+            // picture until then; it confirms or ends the hold.
+            if (hold.RequiredRevision is null && !hold.ResultUnavailable
+                && (hold.AwaitingResult is { } awaiting ? awaiting.SameMapPosition(snapshot)
+                    : hold.Target is { } held && held.Basis.SameMapPreviewInputs(snapshot)
+                        && !ReferenceEquals(held.Basis.Overlays, snapshot.Overlays)))
+            {
+                hold.AwaitingResult = snapshot;
+                return;
+            }
             EndCompositionHold();
             return;
         }
@@ -200,8 +239,8 @@ public sealed partial class MapControl
             }
         }
         if (_frameAcquisition is null && _wheelFrameAcquisition is null && _heldFrameAcquisition is null
-            && hold.Adapter.GetAcquisitionRequest() is { } request && request == _heldLastRequest
-            && hold.Retried != request)
+            && hold.Adapter.GetAcquisitionRequest() is { } request && request.IsSameFrame(_heldLastRequest)
+            && !request.IsSameFrame(hold.Retried))
         {
             hold.Retried = request;
             hold.Adapter.RetryAcquisition(request);

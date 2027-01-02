@@ -133,7 +133,14 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.Same(held!.Value.SourcePreview, placed.Value.SourcePreview);
                 Assert.Same(held.Value.Geometry, placed.Value.Geometry);
             }
-            Assert.Null(preview.Overlay); // overlays are in the preview raster: never a second pass
+            Assert.Same(source.Overlay, preview.Overlay);
+            Assert.Same(source.OverlayPlan, preview.OverlayPlan);
+            var overlayPlacement = Assert.IsType<WheelOverlayTransform>(preview.WheelOverlay);
+            var scale = preview.Destination.Width / source.Destination.Width;
+            Assert.Equal(scale, overlayPlacement.ScaleX, 5);
+            Assert.Equal(scale, overlayPlacement.ScaleY, 5);
+            Assert.Equal(preview.Destination.X - scale * source.Destination.X, overlayPlacement.X, 4);
+            Assert.Equal(preview.Destination.Y - scale * source.Destination.Y, overlayPlacement.Y, 4);
             f.DeliverCompositionMessages();
             using (var drawn = DrawComposition(f)) Assert.Contains(drawn.Pixels, c => c != InjectedSkiaFeature.Sentinel);
             Assert.Null(handler.HitEvidence);

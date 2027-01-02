@@ -319,6 +319,8 @@ public sealed partial class D1PresentationAdapterTests
     [InlineData("content")]
     [InlineData("resize")]
     [InlineData("incomplete")]
+    [InlineData("overlay-move")]
+    [InlineData("overlay-remove")]
     public Task LateSingleFrameUsesCurrentPositionAndRetires(string outcome) =>
         Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -364,6 +366,10 @@ public sealed partial class D1PresentationAdapterTests
                     window.UpdateLayout();
                 }
                 await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
+                if (outcome == "overlay-move")
+                    model.UpdateOverlay(new MapMarker(marker.Id, new LngLat(-15, 0), marker.FillColor));
+                if (outcome == "overlay-remove") model.RemoveOverlay(marker.Id);
+                await Eventually(() => adapter.AcceptedRevision == model.Snapshot.Revision);
                 release.Set();
                 await worker!.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.Same(previouslyAccepted, control.AdapterFrameLifetimeForTesting);
@@ -402,10 +408,22 @@ public sealed partial class D1PresentationAdapterTests
                 Assert.True(handler.Render(canvas));
                 var viewport = new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
                     new ViewportMetrics(new SizeD(320, 320), 1));
+                static bool IsGreen(SKColor color) => color.Green > 200 && color.Red < 100;
                 var projector = new ScreenProjector(viewport);
                 var point = projector.Project(new RenderInputPoint.World(WebMercator.Project(new LngLat(15, 0))));
                 var red = pixels.GetPixel(40, (int)Math.Round(point.Y));
                 Assert.True(red.Red > 200 && red.Green < 100 && red.Blue < 100, red.ToString());
+                if (outcome is "overlay-move" or "overlay-remove")
+                {
+                    Assert.False(IsGreen(pixels.GetPixel((int)point.X, (int)point.Y)));
+                    if (outcome == "overlay-move")
+                    {
+                        var moved = projector.Project(new RenderInputPoint.World(WebMercator.Project(new LngLat(-15, 0))));
+                        Assert.True(IsGreen(pixels.GetPixel((int)moved.X, (int)moved.Y)));
+                    }
+                    else Assert.DoesNotContain(pixels.Pixels, IsGreen);
+                    return;
+                }
                 var green = pixels.GetPixel((int)point.X, (int)point.Y);
                 Assert.True(green.Green > 200 && green.Red < 100, green.ToString());
                 var nativeSize = pixels.GetPixel((int)point.X, (int)point.Y + 10);

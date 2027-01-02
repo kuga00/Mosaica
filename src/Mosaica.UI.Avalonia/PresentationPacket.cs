@@ -97,8 +97,7 @@ internal sealed class PresentationImages : IDisposable
     public void Dispose() => Interlocked.Exchange(ref _reference, null)?.Dispose();
 }
 
-// MapSnapshot is immutable. A preview with baked-in overlays must have null here:
-// it must not draw a second overlay pass over the captured one.
+// Raster pixels and the immutable overlay pass are published together.
 internal sealed record PresentationPacket(
     PresentationStamp Stamp,
     PresentationLifetime<PresentationImages> Images,
@@ -119,6 +118,7 @@ internal sealed record PresentationPacket(
     internal MapSnapshot? InputSnapshot { get; init; }
     internal LngLat? InputVisualCenter { get; init; }
     internal ProjectedOverlayPlan? OverlayPlan { get; init; }
+    internal ScreenPoint OverlayOffset { get; init; }
     internal bool IsWheelPreview { get; init; }
     internal WheelOverlayTransform? WheelOverlay { get; init; }
     internal IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? MarkerImages { get; init; }
@@ -139,6 +139,8 @@ internal sealed record PresentationPacket(
     // shows only within its own hold generation: the next generation never
     // borrows it as the held map, unlike the other provisional images.
     internal bool HoldProvisionalStaysInGeneration { get; init; }
+
+    internal bool IsFormalFrame => !VisualOnly && RasterViewport is not null && !IsWheelPreview && WheelOverlay is null;
 
     internal bool CoversMap(PresentationImages images)
     {
@@ -176,19 +178,31 @@ internal sealed record PresentationPacket(
             Viewport = target,
             Position = Position with { Center = center },
             Destination = Shift(Destination),
+            OverlayOffset = new(OverlayOffset.X + move.Destination.X, OverlayOffset.Y + move.Destination.Y),
             InertiaSceneCoverage = InertiaSceneCoverage is { } area ? Shift(area) : null,
         };
     }
 
-    internal static ProjectedOverlayPlan? PrepareOverlay(MapSnapshot? snapshot, ViewportSnapshot viewport)
+    internal PresentationPacket WithOverlay(MapSnapshot? snapshot) =>
+        this with
+        {
+            Overlay = snapshot,
+            OverlayOffset = default,
+            OverlayPlan = PrepareOverlay(snapshot, Viewport, OverlayPlan),
+            MarkerImages = ReferenceEquals(Overlay?.Overlays, snapshot?.Overlays)
+                ? MarkerImages : SkiaMarkerAdornments.CaptureImages(snapshot?.Overlays),
+        };
+
+    internal static ProjectedOverlayPlan? PrepareOverlay(MapSnapshot? snapshot, ViewportSnapshot viewport,
+        ProjectedOverlayPlan? previous = null)
     {
         if (snapshot is null) return null;
         var camera = new MapCamera(WebMercator.Unproject(viewport.Camera.CenterWorld), viewport.Camera.Zoom);
         var metrics = viewport.Metrics;
         var mapViewport = new MapViewport(metrics.LogicalSize.Width, metrics.LogicalSize.Height, metrics.DeviceScale);
         var projected = snapshot.Camera == camera && snapshot.Viewport == mapViewport ? snapshot
-            : MapSnapshot.Create(snapshot.Revision, snapshot.IsRunning, camera, mapViewport,
-                snapshot.Content, snapshot.VisibleSourceIds, snapshot.Attribution, snapshot.Overlays, snapshot.InputOriginSequence);
+            : MapSnapshot.CreateWithReuseCandidate(snapshot.Revision, snapshot.IsRunning, camera, mapViewport,
+                snapshot.Content, snapshot.VisibleSourceIds, snapshot.Attribution, snapshot.Overlays, previous, snapshot.ZoomRange);
         return SkiaOverlayRenderer.CreatePlan(projected);
     }
     // Prepare overlays before publication. A preparation failure must not replace
@@ -214,7 +228,7 @@ internal sealed record PresentationPacket(
     {
         var images = PresentationImages.TryCreate(preview);
         return images is null ? null : new(stamp, new(images), source, destination,
-            viewport, null, attribution, position); // captured preview already contains its overlays
+            viewport, null, attribution, position);
     }
 }
 
@@ -234,6 +248,8 @@ internal static class PresentationRenderer
             if (lease.Value.IsBackgroundOnly)
             {
                 SkiaBackgroundRenderer.DrawOutside(canvas, size, null, packet.InertiaBackground);
+                canvas.Translate((float)packet.OverlayOffset.X, (float)packet.OverlayOffset.Y);
+                RenderOverlay(packet.Overlay, packet.OverlayPlan, packet.MarkerImages, canvas, packet.WheelOverlay, drawnOverlays);
                 return;
             }
             if (lease.Value.Scene is { } scene)
@@ -263,17 +279,22 @@ internal static class PresentationRenderer
                 }
             }
             AfterMapForTesting?.Invoke();
-            if (packet.Overlay is { } overlay)
-            {
-                if (packet.WheelOverlay is { } wheel && packet.OverlayPlan is { } retainedPlan)
-                    SkiaOverlayRenderer.RenderWheelCompositionOverlay(canvas, retainedPlan, overlay.Overlays,
-                        drawnOverlays, packet.MarkerImages, wheel.ScaleX, wheel.ScaleY, wheel.X, wheel.Y);
-                else
-                    SkiaOverlayRenderer.RenderCompositionOverlay(canvas,
-                        packet.OverlayPlan ?? SkiaOverlayRenderer.CreatePlan(overlay), overlay.Overlays,
-                        drawnOverlays, packet.MarkerImages);
-            }
+            canvas.Translate((float)packet.OverlayOffset.X, (float)packet.OverlayOffset.Y);
+            RenderOverlay(packet.Overlay, packet.OverlayPlan, packet.MarkerImages, canvas, packet.WheelOverlay, drawnOverlays);
         }
         finally { canvas.RestoreToCount(save); }
+    }
+
+    internal static void RenderOverlay(MapSnapshot? overlay, ProjectedOverlayPlan? plan,
+        IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? images, SKCanvas canvas,
+        WheelOverlayTransform? transform = null, List<DrawnOverlay>? drawn = null)
+    {
+        if (overlay is null) return;
+        if (transform is { } wheel && plan is not null)
+            SkiaOverlayRenderer.RenderWheelCompositionOverlay(canvas, plan, overlay.Overlays,
+                drawn, images, wheel.ScaleX, wheel.ScaleY, wheel.X, wheel.Y);
+        else
+            SkiaOverlayRenderer.RenderCompositionOverlay(canvas,
+                plan ?? SkiaOverlayRenderer.CreatePlan(overlay), overlay.Overlays, drawn, images);
     }
 }

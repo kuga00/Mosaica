@@ -78,20 +78,26 @@ public sealed partial class D1PresentationAdapterTests
             {
                 var revision = f.Model.UpdateOverlay(ContinuationMarker(8));
                 await Eventually(() => f.Adapter.AcceptedRevision == revision);
-                Assert.Null(handler.PressHold);
-                using var frame = new InjectedSkiaFeature(320, 320, 1);
-                Assert.False(f.DrawWithoutPosts(frame));
-                return;
+                Assert.Same(hold, handler.PressHold);
+                using var updated = DrawCompositionHoldingPosts(f);
+                var old = BluePixels(before);
+                var current = BluePixels(updated);
+                Assert.True(old.Count > 0);
+                Assert.InRange(current.Count, old.Count * 0.98, old.Count * 1.02);
+                Assert.InRange(current.X - old.X, 16 * 512 * Math.Pow(2, camera.Zoom) / 360 - 1,
+                    16 * 512 * Math.Pow(2, camera.Zoom) / 360 + 1);
+                Assert.InRange(current.Y - old.Y, -1, 1);
+                Assert.NotEqual(SkiaSharp.SKColors.Blue, updated.GetPixel((int)Math.Round(old.X), (int)Math.Round(old.Y)));
             }
 
-            if (boundary == "click")
+            if (boundary is "click" or "overlay")
             {
                 f.Control.RaiseEvent(new PointerReleasedEventArgs(f.Control, pointer, f.Window, point, 2,
                     new(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased), KeyModifiers.None, MouseButton.Left));
                 Assert.False(f.Control.IsPanningForTesting);
                 Assert.Equal(camera, f.Model.Snapshot.Camera);
                 using var clicked = DrawCompositionHoldingPosts(f);
-                Assert.True(before.Pixels.SequenceEqual(clicked.Pixels));
+                if (boundary == "click") Assert.True(before.Pixels.SequenceEqual(clicked.Pixels));
                 Assert.Null(handler.HitEvidence);
             }
             else
@@ -107,7 +113,9 @@ public sealed partial class D1PresentationAdapterTests
             }
             f.Adapter.AllowFrameCandidateAcquisitionForTesting = null;
             if (f.Adapter.GetAcquisitionRequest() is { } request) f.Adapter.RetryAcquisition(request);
-            await Eventually(() => f.RenderWithoutDrawing(deliver: false) is { CompleteFrameInput: not null });
+            await Eventually(() => f.RenderWithoutDrawing(deliver: false) is { IsFormalFrame: true } replacement
+                && (boundary == "overlay" ? ReferenceEquals(replacement.Overlay, f.Model.Snapshot)
+                    : replacement.CompleteFrameInput is not null));
             Assert.Same(hold, handler.PressHold);
             f.DeliverCompositionMessages();
             Assert.Same(hold, handler.PressHold);

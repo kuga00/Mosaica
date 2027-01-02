@@ -160,6 +160,15 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
         }
     }
 
+    internal void UpdateOverlay(MapSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            if (_images is not null && Basis.SameMapPreviewInputs(snapshot))
+                packet = (packet with { InputSnapshot = snapshot }).WithOverlay(snapshot.Overlays.Count > 0 ? snapshot : null);
+        }
+    }
+
     internal void Activate(long revision) { lock (_gate) _boundary = revision; }
     internal void Move(ScreenPoint previous, ScreenPoint current, MapCamera requestedCamera)
     {
@@ -300,8 +309,6 @@ internal sealed class PressPresentationHold(PresentationPacket packet, Presentat
             if (MovedPicture(selected) is not { } moved || moved.Images.TryAcquire() is not { } lease) return false;
             using (lease)
             {
-                if (HoldsVisiblePicture && moved.Overlay is not null)
-                    moved = moved with { OverlayPlan = PresentationPacket.PrepareOverlay(moved.Overlay, moved.Viewport) };
                 PresentationRenderer.Render(moved, lease, canvas);
             }
             return true;
@@ -361,6 +368,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     private readonly object _lateSingleGate = new();
     private LateSingleFrame? _lateSingle;
     private ViewportSnapshot? _lateSingleTarget;
+    private PresentationPacket? _lateSingleOverlay;
     private (PresentationStamp Stamp, bool StandIn)? _lastPictureDraw;
     private PresentationPacket? _reserved;
     private PanPreviewDisplayEligibility? _reservedGate;
@@ -478,11 +486,27 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         { onTouchDrawCleanupFault?.Invoke(exception); }
     }
 
+    internal void UpdateRetainedOverlays(MapSnapshot snapshot)
+    {
+        PressHold?.UpdateOverlay(snapshot);
+        lock (_standInGate)
+        {
+            _standIn = Refresh(_standIn);
+            _reserved = Refresh(_reserved);
+        }
+
+        PresentationPacket? Refresh(PresentationPacket? packet) =>
+            packet is not null && SourceOf(packet) is { } basis && basis.SameMapPreviewInputs(snapshot)
+                && !ReferenceEquals(basis.Overlays, snapshot.Overlays)
+                ? (packet with { InputSnapshot = snapshot }).WithOverlay(snapshot.Overlays.Count > 0 ? snapshot : null)
+                : packet;
+    }
+
     private static MapSnapshot? SourceOf(PresentationPacket packet) => packet.InputSnapshot ?? packet.Overlay;
 
     private static bool SameMapInputs(MapSnapshot? left, MapSnapshot? right) =>
         left is not null && right is not null && ReferenceEquals(left.Content, right.Content)
-        && ReferenceEquals(left.Overlays, right.Overlays) && left.VisibleSourceIds.SequenceEqual(right.VisibleSourceIds);
+        && left.VisibleSourceIds.SequenceEqual(right.VisibleSourceIds);
 
     private static bool SameSurface(PresentationPacket packet, SizeD size, double scale) =>
         packet.Position.LogicalSize == size && packet.Position.DeviceScale == scale;
@@ -729,6 +753,10 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         {
             var moved = hold is { Center: { } center, Zoom: { } zoom }
                 ? MoveMapOnlyCovering(standIn, lease.Value, center, zoom) : null;
+            if (moved is not null && standIn.OverlayPlan is not null)
+                moved = standIn.MoveInertiaImage(moved.Viewport.Camera.CenterWorld) is { } translated
+                    ? moved with { Overlay = translated.Overlay, OverlayPlan = translated.OverlayPlan,
+                        OverlayOffset = translated.OverlayOffset } : moved;
             PresentationRenderer.Render(moved ?? standIn, lease, canvas);
         }
         // Keep the source packet: the press places it at the current camera
@@ -800,6 +828,20 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             }
             finally { canvas.RestoreToCount(save); }
         }
+        if (packet.OverlayPlan is { } plan && packet.Overlay is { } overlay)
+        {
+            var save = canvas.Save();
+            try
+            {
+                var size = packet.Position.LogicalSize;
+                canvas.ClipRect(SKRect.Create((float)size.Width, (float)size.Height));
+                var offset = packet.OverlayOffset;
+                var transform = new WheelOverlayTransform(0, (float)scale, (float)scale,
+                    (float)(x + scale * offset.X), (float)(y + scale * offset.Y));
+                PresentationRenderer.RenderOverlay(overlay, plan, packet.MarkerImages, canvas, transform);
+            }
+            finally { canvas.RestoreToCount(save); }
+        }
         return true;
     }
 
@@ -836,7 +878,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         WorldXY center, double zoom)
     {
         if (images.Scene is not null || images.IsBackgroundOnly || packet.Position.Zoom != zoom
-            || images.SourcePreview is not null && SourceOf(packet)?.Overlays.Count != 0) return null;
+            || images.SourcePreview is not null && packet.OverlayPlan is null && SourceOf(packet)?.Overlays.Count != 0) return null;
         if (WholeRaster(packet, images.Geometry) is not { } raster) return null;
         var whole = packet with
         {
@@ -873,7 +915,6 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             if (_lastTouchDraw is { } held && ((held.InputSnapshot ?? held.Overlay) is not { } before
                 || (replacement?.InputSnapshot ?? replacement?.Overlay) is not { } after
                 || !ReferenceEquals(before.Content, after.Content)
-                || !ReferenceEquals(before.Overlays, after.Overlays)
                 || !before.VisibleSourceIds.SequenceEqual(after.VisibleSourceIds)))
             {
                 old = held;
@@ -993,11 +1034,10 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private static bool CanKeepWheelBasis(PresentationPacket basis, PresentationPacket? selected) =>
         selected is { } next && ReferenceEquals(basis.Images, next.Images)
-        && ReferenceEquals(basis.Overlay?.Overlays, next.Overlay?.Overlays)
-        && ReferenceEquals(basis.OverlayPlan, next.OverlayPlan)
         && basis.Position.LogicalSize == next.Position.LogicalSize
         && basis.Position.DeviceScale == next.Position.DeviceScale
-        && (next.WheelOverlay is not null || (basis.Position == next.Position
+        && (next.WheelOverlay is not null || (ReferenceEquals(basis.Overlay?.Overlays, next.Overlay?.Overlays)
+            && ReferenceEquals(basis.OverlayPlan, next.OverlayPlan) && basis.Position == next.Position
             && basis.Source == next.Source && basis.Destination == next.Destination));
 
     public override void OnRender(ImmediateDrawingContext context)
@@ -1029,6 +1069,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
                 retired = _lateSingle;
                 _lateSingle = frame;
                 _lateSingleTarget = target;
+                PrepareLateSingleOverlay();
             }
         }
         RetireOptionalTouchDraw(retired?.Packet);
@@ -1037,7 +1078,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
 
     private static bool SameLateSingleInputs(PresentationPacket left, PresentationPacket right) =>
         left.Viewport.Camera == right.Viewport.Camera && left.Overlay is { } basis && right.Overlay is { } current
-        && basis.SamePreviewInputs(current);
+        && basis.SameMapPreviewInputs(current);
 
     internal bool RetireIncompatibleLateSingle(MapSnapshot? snapshot, ViewportMetrics surface)
     {
@@ -1045,12 +1086,18 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         lock (_lateSingleGate)
         {
             if (_lateSingle?.Packet is not { } packet) return false;
-            if (snapshot is { IsRunning: true } && packet.Overlay!.SamePreviewInputs(snapshot)
+            if (snapshot is { IsRunning: true } && SourceOf(packet) is { } basis && basis.SameMapPreviewInputs(snapshot)
                 && packet.Position.LogicalSize == surface.LogicalSize && packet.Position.DeviceScale == surface.DeviceScale)
-                return false;
+            {
+                if (ReferenceEquals(basis.Overlays, snapshot.Overlays)) return false;
+                _lateSingle = _lateSingle with { Packet = packet with { InputSnapshot = snapshot } };
+                PrepareLateSingleOverlay();
+                return true;
+            }
             retired = packet;
             _lateSingle = null;
             _lateSingleTarget = null;
+            _lateSingleOverlay = null;
         }
         RetireOptionalTouchDraw(retired);
         return true;
@@ -1062,8 +1109,18 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         {
             if (_terminated || _lateSingle is null || _lateSingleTarget == target) return false;
             _lateSingleTarget = target;
+            PrepareLateSingleOverlay();
             return true;
         }
+    }
+
+    private void PrepareLateSingleOverlay()
+    {
+        if (_lateSingle is not { Packet: var packet } || _lateSingleTarget is not { } target)
+        { _lateSingleOverlay = null; return; }
+        var snapshot = SourceOf(packet);
+        _lateSingleOverlay = (packet with { Viewport = target, OverlayPlan = _lateSingleOverlay?.OverlayPlan })
+            .WithOverlay(snapshot is { Overlays.Count: > 0 } ? snapshot : null);
     }
 
     internal static double MapCoverage(PresentationPacket packet, PresentationImages images)
@@ -1111,11 +1168,14 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
     {
         LateSingleFrame frame;
         ViewportSnapshot target;
+        PresentationPacket overlay;
         lock (_lateSingleGate)
         {
-            if (_terminated || _lateSingle is not { } current || _lateSingleTarget is not { } viewport) return false;
+            if (_terminated || _lateSingle is not { } current || _lateSingleTarget is not { } viewport
+                || _lateSingleOverlay is not { } prepared) return false;
             frame = current;
             target = viewport;
+            overlay = prepared;
         }
         if (frame.Packet.Images.TryAcquire() is not { } lease) return false;
         using (lease)
@@ -1132,7 +1192,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
                 Destination = destination,
                 Viewport = target,
                 Position = new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale),
-                OverlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay!, target),
+                Overlay = overlay.Overlay, OverlayPlan = overlay.OverlayPlan, MarkerImages = overlay.MarkerImages,
             };
             BeforeLateSingleDrawForTesting?.Invoke();
             lock (_lateSingleGate)
@@ -1248,8 +1308,14 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
         {
             var drawn = new PresentationDrawn(packet.Stamp, packet.Position, packet);
             // Mark posted only after scheduling succeeds; a missed Post can retry.
-            if (PostForTesting is { } post) post(() => _onDrawn(drawn));
-            else Dispatcher.UIThread.Post(() => _onDrawn(drawn));
+            var reportDraw = packet.LoadTicket?.CaptureSuccessfulDraw();
+            void Notify()
+            {
+                reportDraw?.Invoke();
+                _onDrawn(drawn);
+            }
+            if (PostForTesting is { } post) post(Notify);
+            else Dispatcher.UIThread.Post(Notify);
             _postedRevision = packet.Stamp.Revision;
         }
         return true;
@@ -1270,7 +1336,7 @@ internal sealed class PresentationHandler(Action<PresentationDrawn> onDrawn, boo
             {
                 RecordHitDraw(epoch, packet.Stamp, null);
                 if (exception is not (OperationCanceledException or ObsoleteFrameRenderException)
-                    && packet.LoadTicket is { } ticket && ticket.Matches(packet)) ticket.DrawFailed();
+                    && packet.LoadTicket is { } ticket) ticket.DrawFailed();
                 throw;
             }
         }

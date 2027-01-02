@@ -226,7 +226,7 @@ public sealed partial class MapControl
             bool Owns() => ReferenceEquals(epoch, _touchEpoch) && ReferenceEquals(adapter, _presentationAdapter)
                 && !_disposed && adapter.IsInputEnabled && request.Expected.Snapshot.Viewport == TouchViewport()
                 && !_touch.Suppressed && (motion is null || _touch.Owns(motion));
-            if (!Owns() || adapter.ReadTouchCameraBasis() != request.Expected)
+            if (!Owns())
             { CancelTouch(releaseContacts: false); return; }
             BeginTouchPresentation(adapter, request.Expected.Snapshot);
             if (!Owns())

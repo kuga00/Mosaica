@@ -781,7 +781,9 @@ public sealed partial class D1PresentationAdapterTests
             new MapMarker("marker", Position(0, 0), new MapOverlayColor(0, 255, 0, 255), diameter: 12),
             new MapPolyline("line", [Position(-70, -40), Position(-40, -40)], new MapOverlayColor(0, 0, 255, 255), 8),
             new MapPolygon("polygon", [Position(40, 40), Position(70, 40), Position(70, 70), Position(40, 70)],
-                [], new MapOverlayColor(255, 255, 0, 255))
+                [], new MapOverlayColor(255, 255, 0, 255)),
+            new MapPolygon("half", [Position(-70, 40), Position(-40, 40), Position(-40, 70), Position(-70, 70)],
+                [], new MapOverlayColor(0, 0, 255, 128))
         ]);
         var snapshot = model.Snapshot;
         var viewport = new ViewportSnapshot(new CameraState(
@@ -806,14 +808,18 @@ public sealed partial class D1PresentationAdapterTests
         using var preview = PanPreviewImage.Capture(lifetime, snapshot);
         using var pixels = SKBitmap.FromImage(preview.Image);
         var expected = new ScreenProjector(viewport);
-        using var target = new RenderTargetBitmap(new PixelSize((int)(320 * dpi), (int)(320 * dpi)),
-            new Vector(96 * dpi, 96 * dpi));
-        using (var operation = new PanPreviewDrawOperation(preview, default, new Size(320, 320)))
-        using (var context = target.CreateDrawingContext()) context.Custom(operation);
-        using var stream = new MemoryStream();
-        target.Save(stream, PngBitmapEncoderOptions.Default);
-        stream.Position = 0;
-        using var cropped = SKBitmap.Decode(stream)!;
+        await using var f = await InertiaFixture.Create(zoom: zoom, content: setup.Content);
+        if (dpi != 1) f.Window.SetRenderScaling(dpi);
+        f.Model.ReplaceOverlays(snapshot.Overlays);
+        await Eventually(() => f.Render() && f.Control.AdapterAcceptedSnapshotForTesting is { } accepted
+            && accepted.Viewport.DeviceScale == dpi && accepted.Overlays.Count == 4);
+        f.Adapter.AllowFrameCandidateAcquisitionForTesting = () => false;
+        f.Control.SeedPanPreviewForTesting(SKImage.FromBitmap(pixels), viewport,
+            WebMercator.Unproject(viewport.Camera.CenterWorld));
+        f.RenderWithoutDrawing();
+        using var feature = new InjectedSkiaFeature(320, 320, dpi);
+        Assert.True(f.DrawWithoutPosts(feature));
+        using var cropped = feature.Snapshot();
         foreach (var (position, color) in new[]
         {
             (Position(0, 0), SKColors.Lime),
@@ -822,10 +828,19 @@ public sealed partial class D1PresentationAdapterTests
         })
         {
             var point = expected.Project(new RenderInputPoint.World(WebMercator.Project(position)));
-            Assert.Equal(color, pixels.GetPixel((int)Math.Floor(point.X * dpi), (int)Math.Floor(point.Y * dpi)));
+            Assert.NotEqual(color, pixels.GetPixel((int)Math.Floor(point.X * dpi), (int)Math.Floor(point.Y * dpi)));
             Assert.Equal(color, cropped.GetPixel((int)Math.Floor((point.X - 500) * dpi),
                 (int)Math.Floor((point.Y - 500) * dpi)));
         }
+        // Drawing the half-transparent polygon twice would leave only a quarter of the map's color.
+        var half = expected.Project(new RenderInputPoint.World(WebMercator.Project(Position(-55, 55))));
+        var x = (int)Math.Floor((half.X - 500) * dpi);
+        var y = (int)Math.Floor((half.Y - 500) * dpi);
+        var map = cropped.GetPixel(x, y + (int)(25 * dpi));
+        var blended = cropped.GetPixel(x, y);
+        Assert.NotEqual(SKColors.Blue, map);
+        Assert.InRange(blended.Red, map.Red * 127 / 255 - 2, map.Red * 127 / 255 + 2);
+        Assert.InRange(blended.Blue, 128 + map.Blue * 127 / 255 - 2, 128 + map.Blue * 127 / 255 + 2);
         Assert.Same(snapshot, model.Snapshot);
         Assert.Equal(new MapCamera(new LngLat(0, 0), zoom), snapshot.Camera);
         Assert.Equal(new MapViewport(320, 320, dpi), snapshot.Viewport);
@@ -1157,7 +1172,7 @@ public sealed partial class D1PresentationAdapterTests
                 model = new MapModel(adapter, new MapCamera(WebMercator.Unproject(origin), 3), new MapViewport(768, 320, 1));
                 model.SetContent(setup.Content);
                 if (boundary == "overlay") model.AddOverlay(new MapMarker("overlay", WebMercator.Unproject(origin),
-                    new MapOverlayColor(0, 0, 255, 255), 5));
+                    new MapOverlayColor(0, 0, 255, 128), 5));
                 await model.StartAsync();
                 async Task Ready() => await Eventually(() =>
                 {
@@ -1223,7 +1238,7 @@ public sealed partial class D1PresentationAdapterTests
                     await gateReleased.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     control.RequestAdapterInvalidate();
                 }
-                if (boundary is "symbol" or "overlay")
+                if (boundary == "symbol")
                 {
                     Assert.Equal(0, control.RetainedTilePreviewDrawsForTesting);
                     Assert.Equal((0L, 0), control.RetainedTileSceneProtectionForTesting);
@@ -1247,7 +1262,14 @@ public sealed partial class D1PresentationAdapterTests
                     Assert.True(protection.Value.Scenes > 0);
                     using var capture = window.CaptureRenderedFrame();
                     using var pixels = Decode(capture);
-                    Assert.True(IsRed(pixels.GetPixel(384, 160)));
+                    var center = pixels.GetPixel(384, 160);
+                    if (boundary == "overlay")
+                    {
+                        Assert.InRange(center.Red, 125, 130);
+                        Assert.InRange(center.Blue, 125, 130);
+                        Assert.True(IsRed(pixels.GetPixel(390, 160)));
+                    }
+                    else Assert.True(IsRed(center));
                 }
                 if (boundary == "release")
                 {
@@ -10450,9 +10472,10 @@ public sealed partial class D1PresentationAdapterTests
 
     [Trait("Category", "E2E")]
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task PanBuffer_UsesCurrentIncompleteCandidateWhenAcceptedPreviewIsOffscreen(bool invalidateDuringCapture)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task PanBuffer_UsesCurrentIncompleteCandidateWhenAcceptedPreviewIsOffscreen(bool invalidateDuringCapture, bool updateOverlay = false)
     {
         await Stage1AcceptanceTests.RunOnUiThread(async () =>
         {
@@ -10462,6 +10485,8 @@ public sealed partial class D1PresentationAdapterTests
             var window = new Window { Width = 320, Height = 320, Content = control };
             window.Show();
             MapModel? model = null;
+            using var releaseOverlay = new ManualResetEventSlim();
+            var enteredOverlay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var setup = CreateTwoSourcePixelContent();
             try
             {
@@ -10490,6 +10515,11 @@ public sealed partial class D1PresentationAdapterTests
                 var outcomes = new List<CandidatePreviewCaptureResult>();
                 long injectedAfterSequence = -1;
                 control.CandidatePreviewCaptureResultForTesting = outcomes.Add;
+                if (updateOverlay) control.BeforeTemporaryCaptureForTesting = _ =>
+                {
+                    enteredOverlay.TrySetResult();
+                    if (!releaseOverlay.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                };
                 control.AfterCandidatePreviewCaptureForTesting = identity =>
                 {
                     candidateCaptureCalls++;
@@ -10521,6 +10551,14 @@ public sealed partial class D1PresentationAdapterTests
                 var requestedCamera = model.Snapshot.Camera;
                 var expectedRequestIdentity = adapter.CreateFrameIdentityForTesting(false, 0, 0, 0);
 
+                if (updateOverlay)
+                {
+                    await Eventually(() => { using var capture = window.CaptureRenderedFrame(); return enteredOverlay.Task.IsCompleted; });
+                    model.AddOverlay(ContinuationMarker(0));
+                    await Eventually(() => ReferenceEquals(adapter.SnapshotForTesting, model.Snapshot));
+                    releaseOverlay.Set();
+                }
+
                 SKBitmap? candidatePixels = null;
                 try
                 {
@@ -10528,12 +10566,21 @@ public sealed partial class D1PresentationAdapterTests
                     {
                         using var frame = window.CaptureRenderedFrame();
                         using var pixels = Decode(frame);
+                        if (updateOverlay && outcomes.Count != 0) Assert.True(outcomes[0].Published);
                         if (invalidateDuringCapture && candidateCaptureCalls < 2) return false;
                         if (control.PanPreviewCandidateIdentityForTesting is not
                                 { IsComplete: false, ItemCount: > 0 })
                             return false;
-                        if (!ContainsColor(pixels, IsRed)) return false;
-                        candidatePixels = pixels.Copy();
+                        if (!ContainsColor(pixels, IsRed) && !updateOverlay) return false;
+                        if (updateOverlay)
+                        {
+                            using var draw = new InjectedSkiaFeature(320, 320, 1);
+                            if (!control.CompositionHandlerForTesting!.RenderWithFeature(draw)) return false;
+                            using var shown = draw.Snapshot();
+                            if (!ContainsColor(shown, IsRed)) return false;
+                            candidatePixels = shown.Copy();
+                        }
+                        else candidatePixels = pixels.Copy();
                         return true;
                     });
 

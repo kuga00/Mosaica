@@ -59,7 +59,7 @@ public sealed partial class MapControl
                 && !(_pairCapacityVersion is not null && _pairCapacityCandidate is { } waiting
                     && ReferenceEquals(display.GenerationCandidate, waiting)))
             || size.Width <= 0 || size.Height <= 0 || scale != raster.Position.DeviceScale
-            || (raster.InputSnapshot ?? raster.Overlay)?.Overlays.Count != 0) return false;
+            || (display.Adapter.ReadTouchCameraBasis()?.Snapshot ?? display.Snapshot).Overlays.Count != 0) return false;
         using var loan = raster.Images.TryAcquire();
         if (loan is null || loan.Value.Scene is not null) return false;
         _touch.Clear();
@@ -92,7 +92,7 @@ public sealed partial class MapControl
         if (packet.VisualOnly || packet.WheelOverlay is not null || packet.HoldProvisionalStaysInGeneration
             || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
-            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SamePreviewInputs(snapshot)
+            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SameMapPreviewInputs(snapshot)
             || packet.Images.TryAcquire() is not { } lease) return null;
         if (!CanBorrowMapPixels(packet, lease.Value))
         {
@@ -114,7 +114,7 @@ public sealed partial class MapControl
             || snapshot.Viewport != TouchViewport()
             || packet.Position.LogicalSize != new SizeD(Bounds.Width, Bounds.Height)
             || packet.Position.DeviceScale != GetRenderScaling()
-            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SamePreviewInputs(snapshot))
+            || (packet.InputSnapshot ?? packet.Overlay) is not { } basis || !basis.SameMapPreviewInputs(snapshot))
             return null;
         var target = MapInputInteraction.SnapshotViewport(snapshot);
         if (lease.Value.IsBackgroundOnly || !TryGetTouchTransform(packet, lease.Value, target, out var source, out var area)
@@ -133,8 +133,12 @@ public sealed partial class MapControl
                 InputSnapshot = snapshot,
                 ShowLabels = packet.ShowLabels,
                 MarkerImages = packet.MarkerImages,
+                OverlayPlan = PresentationPacket.PrepareOverlay(packet.Overlay, target),
                 InertiaBackground = packet.InertiaBackground,
             };
+            var latest = snapshot.Overlays.Count > 0 ? snapshot : null;
+            if (!ReferenceEquals(packet.Overlay?.Overlays, latest?.Overlays))
+                held = held.WithOverlay(latest);
             return new(held, images, snapshot) { HoldsVisiblePicture = true };
         }
         catch { reference.Dispose(); throw; }
@@ -188,17 +192,31 @@ public sealed partial class MapControl
         InvalidateSeparatedFrameGeneration();
     }
 
-    private bool OwnsAppliedTouchSnapshot(TouchCameraBasis basis) => _touchBasis == basis
-        || (_touchSending && _touchDisplay?.Sending is { } pending && basis.Snapshot.InputOriginSequence == pending);
+    private bool SyncTouchBasis(TouchCameraBasis live)
+    {
+        if (_touchBasis is { } previous && previous.Run == live.Run
+            && previous.Snapshot.SameMapPosition(live.Snapshot))
+        {
+            _touchBasis = live;
+            if (_touchDisplay is { } display && !ReferenceEquals(display.Snapshot, live.Snapshot)
+                && display.Snapshot.SameMapPosition(live.Snapshot))
+            {
+                display.Snapshot = live.Snapshot;
+                RequestAdapterInvalidateAfterRender();
+            }
+            return true;
+        }
+        return _touchSending && _touchDisplay?.Sending is { } pending && live.Snapshot.InputOriginSequence == pending;
+    }
 
     private void UpdateTouchPresentation(MapSnapshot snapshot)
     {
         if (_touchDisplay is not { } display) return;
-        display.HasChanged |= !ReferenceEquals(display.Snapshot, snapshot);
+        display.HasChanged |= display.Snapshot.Camera != snapshot.Camera;
         display.Snapshot = snapshot;
         display.Sending = null;
         if (display.Raster is { } raster && (raster.InputSnapshot ?? raster.Overlay) is { } origin
-            && !origin.SamePreviewInputs(snapshot))
+            && !origin.SameMapPreviewInputs(snapshot))
             ReleaseTouchRaster(display);
         RequestAdapterInvalidateAfterRender();
     }
@@ -241,14 +259,18 @@ public sealed partial class MapControl
     }
 
     private bool HasCurrentCompleteTouchFrame(TouchDisplay display) =>
-        ReferenceEquals(_adapterAcceptedSnapshot, display.Snapshot)
+        _adapterAcceptedSnapshot is { } accepted && accepted.SameMapPosition(display.Snapshot)
         && _adapterFrameIdentity is { IsComplete: true } identity
-        && display.Adapter.IsSeparatedFrameCurrent(identity);
+        && display.Adapter.IsSeparatedRasterCurrent(identity);
+
+    private bool ShowsCurrentTouchFrame(TouchDisplay display) =>
+        _compositionPacket is { IsFormalFrame: true, Overlay: { } shown }
+        && shown.SameMapPosition(display.Snapshot) && ReferenceEquals(shown.Overlays, display.Snapshot.Overlays);
 
     private void TryFinishTouchPresentation()
     {
         if (!TouchOwnsInput && !_touchFlick.IsGliding && _touchDisplay is { } display && HasCurrentCompleteTouchFrame(display)
-            && _compositionPacket is { VisualOnly: false } packet && ReferenceEquals(packet, _touchLastDrawn))
+            && ShowsCurrentTouchFrame(display) && ReferenceEquals(_compositionPacket, _touchLastDrawn))
             RetireTouchPresentation();
     }
 
@@ -288,7 +310,7 @@ public sealed partial class MapControl
         if (_pairAttempt == candidate.Identity) _pairAttempt = null;
         if (ReferenceEquals(_presentationAdapter, display.Adapter) && !HasCurrentCompleteTouchFrame(display)
             && candidate.Identity.IsComplete && display.Adapter.GetAcquisitionRequest() is { } request
-            && ReferenceEquals(request.Snapshot, candidate.Snapshot)
+            && request.Snapshot.SameMapPosition(candidate.Snapshot)
             && request.Generation == candidate.Identity.SessionGeneration
             && request.Submission == candidate.Identity.SubmissionRevision
             && request.Sequence == candidate.Identity.InvalidationSequence)
@@ -298,12 +320,14 @@ public sealed partial class MapControl
     private bool IsCurrentTouchRequest(TouchDisplay display, AvaloniaMapPresentationAdapter.AcquisitionRequest request) =>
         ReferenceEquals(display, _touchDisplay) && ReferenceEquals(display.Adapter, _presentationAdapter)
         && !_disposed && display.Adapter.IsInputEnabled && display.Snapshot.Viewport == TouchViewport()
-        && ReferenceEquals(display.Adapter.ReadTouchCameraBasis()?.Snapshot, display.Snapshot)
-        && ReferenceEquals(display.Snapshot, request.Snapshot) && display.Adapter.GetAcquisitionRequest() == request;
+        // A marker update can reach the model before it is applied. The map
+        // pixels of the applied request are still the ones to show.
+        && display.Adapter.ReadTouchCameraBasis()?.Snapshot.SameMapPosition(display.Snapshot) == true
+        && display.Snapshot.SameMapPosition(request.Snapshot) && request.IsSameFrame(display.Adapter.GetAcquisitionRequest());
 
     private bool IsCurrentTouchCandidate(TouchDisplay display, AdapterFrameCandidate candidate) =>
         display.Adapter.GetAcquisitionRequest() is { } request && IsCurrentTouchRequest(display, request)
-        && ReferenceEquals(candidate.Snapshot, request.Snapshot)
+        && display.Adapter.IsRasterSnapshotCurrent(candidate.Snapshot)
         && candidate.Identity.SessionGeneration == request.Generation
         && candidate.Identity.SubmissionRevision == request.Submission
         && candidate.Identity.InvalidationSequence == request.Sequence;
@@ -323,7 +347,6 @@ public sealed partial class MapControl
             var snapshot = live.Snapshot;
             if (snapshot.Viewport == resize && snapshot.Camera == display.Snapshot.Camera
                 && ReferenceEquals(snapshot.Content, display.Snapshot.Content)
-                && ReferenceEquals(snapshot.Overlays, display.Snapshot.Overlays)
                 && snapshot.VisibleSourceIds.SequenceEqual(display.Snapshot.VisibleSourceIds))
             {
                 display.Snapshot = snapshot;
@@ -336,8 +359,11 @@ public sealed partial class MapControl
         }
         if (display.Snapshot.Viewport != TouchViewport())
         { CancelTouch(releaseContacts: false); return true; }
+        if (display.CarryingCapacityResize && display.Adapter.ReadTouchCameraBasis()?.Snapshot.Overlays.Count > 0)
+        { CancelTouch(releaseContacts: false); return false; }
         if (_touchSending) { RenderTouchRaster(display); return true; }
-        if (!ReferenceEquals(display.Adapter.ReadTouchCameraBasis()?.Snapshot, display.Snapshot))
+        if (display.Adapter.ReadTouchCameraBasis() is not { } basis
+            || !ReferenceEquals(basis.Snapshot, display.Snapshot) && !SyncTouchBasis(basis))
         { CancelTouch(releaseContacts: false); return true; }
 
         // The glide can replay the already-held image. Don't start a new
@@ -388,6 +414,8 @@ public sealed partial class MapControl
         { RenderTouchRaster(display); return true; }
         if (HasCurrentCompleteTouchFrame(display))
         {
+            if (!ShowsCurrentTouchFrame(display) && _adapterFrameOwner is { } owner)
+                SendCompositionFrame(owner, display.Snapshot);
             TryFinishTouchPresentation();
             if (!ReferenceEquals(_touchDisplay, display)) return false;
             if (!TouchOwnsInput && _compositionPacket is null) RetireTouchPresentation();
@@ -398,6 +426,7 @@ public sealed partial class MapControl
             if (acquisition.Task?.IsCompleted != true) { RenderTouchRaster(display); return true; }
             var candidate = acquisition.Take();
             var valid = acquisition.IsValid;
+            if (acquisition.RejectedBeforeSession && acquisition.Request.IsSameFrame(display.Attempt)) display.Attempt = null;
             RetireTouchAcquisition(acquisition);
             if (acquisition.Error is { } error && ReferenceEquals(acquisition.Epoch, display))
                 display.Adapter.RecordRenderStageFault(error);
@@ -420,7 +449,7 @@ public sealed partial class MapControl
                 RetryConsumedTouchRequest(display, issued);
         }
         if (display.Adapter.GetAcquisitionRequest() is { } request && IsCurrentTouchRequest(display, request)
-            && display.Attempt != request)
+            && !request.IsSameFrame(display.Attempt))
             StartTouchAcquisition(display, request);
         RenderTouchRaster(display);
         return true;
@@ -446,7 +475,13 @@ public sealed partial class MapControl
         Dispatcher.UIThread.ShutdownStarted += work.Shutdown;
         work.Task = Task.Run(() =>
         {
-            try { if (work.IsValid) work.Store(work.Adapter.TryAcquireRequestedCandidate(request)); }
+            try
+            {
+                if (!work.IsValid) return;
+                var result = work.Adapter.TryAcquireRequestedCandidate(request, out var rejectedBeforeSession);
+                work.RejectedBeforeSession = rejectedBeforeSession;
+                work.Store(result);
+            }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error)) { work.Error = error; }
         });
         _ = work.Task.ContinueWith(_ =>
@@ -467,11 +502,13 @@ public sealed partial class MapControl
     {
         if (!ReferenceEquals(_touchDisplay, display) || _adapterTransferInProgress
             || _adapterPresentationTransaction is { Outcome: AdapterTransactionOutcome.Active }
-            || !display.CarryingCapacityResize && ReferenceEquals(_adapterAcceptedSnapshot, display.Snapshot)
-                && _compositionPacket is { VisualOnly: false }) return;
+            || !display.CarryingCapacityResize && ShowsCurrentTouchFrame(display)) return;
         var target = MapInputInteraction.SnapshotViewport(display.Snapshot);
         if (display.Raster is { } raster && raster.Images.TryAcquire() is { } lease)
         {
+            var overlay = display.Snapshot.Overlays.Count > 0
+                && (raster.Overlay is not null || raster.InputSnapshot?.Overlays.Count == 0
+                    || lease.Value.SourcePreview?.InputSnapshot is not null) ? display.Snapshot : null;
             if (!display.CarryingCapacityResize && TryGetTouchTransform(raster, lease.Value, target, out var source, out var area))
             {
                 var placement = new PresentationRect(area.X, area.Y, area.Width, area.Height);
@@ -479,7 +516,7 @@ public sealed partial class MapControl
                 var location = raster.RasterViewport is { } rasterViewport
                     ? new DisplayedRasterLocation(rasterViewport, source.ToSkia(), placement.ToSkia()) : (DisplayedRasterLocation?)null;
                 SendCompositionPacket(PresentationImages.Borrow(lease), raster, source, placement, target,
-                    raster.Overlay is { Overlays.Count: > 0 } ? display.Snapshot : null, display.Snapshot.Attribution,
+                    overlay, display.Snapshot.Attribution,
                     new(target.Camera.CenterWorld, target.Camera.Zoom, target.Metrics.LogicalSize, target.Metrics.DeviceScale),
                     showLabels: raster.ShowLabels, inputSnapshot: display.Snapshot, drawEligibility: display.Eligibility,
                     visualOnly: true, rasterLocation: location);
@@ -502,7 +539,7 @@ public sealed partial class MapControl
             }
             var previousLocation = display.CarryingCapacityResize ? null : previous.RasterLocation;
             SendCompositionPacket(PresentationImages.Borrow(lease), raster, previous.Source, destination,
-                previous.Viewport, display.CarryingCapacityResize ? null : previous.Overlay, previous.Attribution, position,
+                previous.Viewport, display.CarryingCapacityResize ? null : overlay, display.Snapshot.Attribution, position,
                 showLabels: previous.ShowLabels, inputSnapshot: previous.InputSnapshot, drawEligibility: display.Eligibility,
                 inertiaBackground: previous.InertiaBackground, inertiaSceneCoverage: previous.InertiaSceneCoverage, visualOnly: true,
                 rasterLocation: previousLocation);

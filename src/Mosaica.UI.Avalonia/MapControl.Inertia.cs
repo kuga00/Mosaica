@@ -6,6 +6,7 @@ using Avalonia.Rendering.SceneGraph;
 using Avalonia.Skia;
 using Mosaica.Control;
 using Mosaica.Core;
+using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
 using SkiaSharp;
@@ -54,12 +55,17 @@ public sealed partial class MapControl
             Interlocked.Exchange(ref _drawn, new InertiaDrawn(center, packet))?.Dispose();
 
         internal void RecordDirect(LngLat center, ViewportSnapshot target, PresentationImages images,
-            PresentationRect source = default, PresentationRect destination = default, PresentationRect? sceneCoverage = null)
+            PresentationRect source = default, PresentationRect destination = default, PresentationRect? sceneCoverage = null,
+            MapSnapshot? overlay = null, ProjectedOverlayPlan? plan = null,
+            IReadOnlyDictionary<MapMarkerIcon, SkiaMarkerAdornments.Image>? markers = null)
         {
             var size = target.Metrics.LogicalSize;
-            RecordDrawn(center, new(default, new(images), source, destination, target, null,
+            RecordDrawn(center, new(default, new(images), source, destination, target, overlay,
                 Snapshot.Attribution, new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale))
-            { InputSnapshot = Snapshot, InputVisualCenter = center, InertiaBackground = Background, InertiaSceneCoverage = sceneCoverage });
+            {
+                InputSnapshot = Snapshot, InputVisualCenter = center, InertiaBackground = Background,
+                InertiaSceneCoverage = sceneCoverage, OverlayPlan = plan, MarkerImages = markers,
+            });
         }
         internal object? Reservation;
         internal bool Ending;
@@ -74,17 +80,18 @@ public sealed partial class MapControl
         ulong Sequence, AvaloniaMapPresentationAdapter Adapter, bool NaturalEnd)
     {
         internal readonly PanPreviewDisplayEligibility Eligibility = new();
+        internal bool Applied;
         internal PresentationPacket? DisplayPacket() => NaturalEnd
             ? Drawn.Packet.MoveInertiaImage(WebMercator.Project(Camera.Center))
             : Drawn.Packet;
         internal bool Matches(MapSnapshot? snapshot) =>
-            snapshot is { IsRunning: true } && Before.SamePreviewInputs(snapshot)
-            && (ReferenceEquals(Before, snapshot)
-                || snapshot.InputOriginSequence == Sequence && snapshot.Camera == Camera);
+            snapshot is { IsRunning: true } && Before.SameMapPreviewInputs(snapshot)
+            && (Before.SameMapPosition(snapshot)
+                || (Applied || Adapter.ResolvedInputOf(snapshot) == Sequence) && snapshot.Camera == Camera);
     }
 
     private static bool IsInertiaFinalFrame(InertiaRelease release, MapSnapshot snapshot) =>
-        !ReferenceEquals(release.Before, snapshot) && release.Matches(snapshot);
+        !release.Before.SameMapPosition(snapshot) && release.Matches(snapshot);
 
     private readonly TimeProvider _animationClock;
     private readonly IAnimationFrameScheduler _animationScheduler;
@@ -107,7 +114,7 @@ public sealed partial class MapControl
             || release.Camera.Zoom != Zoom || release.Adapter.SnapshotForTesting?.Camera.Zoom != release.Camera.Zoom) return;
         // An admitted final frame may have drawn before its UI notification.
         PresentationStamp? selectedFinalStamp = null;
-        if (_compositionPacket is { Overlay: { } snapshot } selected && IsInertiaFinalFrame(release, snapshot))
+        if (_compositionPacket is { IsFormalFrame: true, Overlay: { } snapshot } selected && IsInertiaFinalFrame(release, snapshot))
         {
             if (handler.LastWholeDrawStamp == selected.Stamp) return;
             if (selected.CompleteFrameInput == release.Sequence) selectedFinalStamp = selected.Stamp;
@@ -122,6 +129,10 @@ public sealed partial class MapControl
             || packet?.Images.TryAcquire() is not { } lease) return;
         if (!packet.CoversMap(lease.Value)) { lease.Dispose(); return; }
         var images = PresentationImages.Borrow(lease);
+        var snapshot = CurrentPreviewOverlay(basis);
+        var overlay = snapshot is { Overlays.Count: > 0 } ? snapshot : null;
+        if (!ReferenceEquals(packet.Overlay?.Overlays, overlay?.Overlays))
+            packet = packet.WithOverlay(overlay);
         handler.SetPressHold(new(packet with { Images = new(images) }, images, basis, naturalReleaseInput, selectedFinalStamp));
     }
 
@@ -142,7 +153,7 @@ public sealed partial class MapControl
     private void CheckPressPresentationCompatibility(MapSnapshot? snapshot)
     {
         if (_compositionHandler?.PressHold is { Basis: var basis } && (snapshot is not { IsRunning: true }
-            || snapshot.Camera.Zoom != basis.Camera.Zoom || !basis.SamePreviewInputs(snapshot)))
+            || snapshot.Camera.Zoom != basis.Camera.Zoom || !basis.SameMapPreviewInputs(snapshot)))
             ClearPressPresentationHold();
     }
 
@@ -172,7 +183,8 @@ public sealed partial class MapControl
         if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             return ShowCompositionInertiaRelease(release);
         if (release.DisplayPacket() is not { } packet || packet.Images.TryAcquire() is not { } lease) return false;
-        var operation = new InertiaReleaseDraw(packet, release.Eligibility, lease);
+        var operation = new InertiaReleaseDraw(packet.WithOverlay(CurrentPreviewOverlay(release.Before)),
+            release.Eligibility, lease);
         try { context.Custom(operation); }
         catch { operation.Dispose(); throw; }
         return true;
@@ -229,7 +241,7 @@ public sealed partial class MapControl
             || preview.Viewport.Metrics.LogicalSize.Height < Bounds.Height
             || !PanPreviewIntersects(preview, visualCenter)
             || (_panPreviewCandidateIdentity is { } identity && !CanRenderCandidatePreview(identity, preview.Viewport.Camera))
-            || adapter.SnapshotForTesting is not { IsRunning: true } snapshot || !accepted.SamePreviewInputs(snapshot)
+            || adapter.SnapshotForTesting is not { IsRunning: true } snapshot || !accepted.SameMapPreviewInputs(snapshot)
             || adapter.ReadConditionalCameraStart() is not { } initial || initial.Viewport != snapshot.Viewport)
             return false;
 
@@ -279,12 +291,12 @@ public sealed partial class MapControl
         && ReferenceEquals(_presentationAdapter, run.Adapter);
 
     private bool CanShowInertiaPreview(PanInertiaRun run) =>
-        run.Adapter.SnapshotForTesting is { IsRunning: true } snapshot && run.Snapshot.SamePreviewInputs(snapshot)
+        run.Adapter.SnapshotForTesting is { IsRunning: true } snapshot && run.Snapshot.SameMapPreviewInputs(snapshot)
         && snapshot.Viewport == new MapViewport(Bounds.Width, Bounds.Height, GetRenderScaling());
 
     private bool CanUseInertiaPanBuffer(PanInertiaRun run) =>
         IsCurrentInertia(run) && !run.Ending && run.Adapter.IsInputEnabled
-        && ReferenceEquals(run.Snapshot, run.Adapter.SnapshotForTesting)
+        && run.Adapter.SnapshotForTesting is { } current && run.Snapshot.SameMapPosition(current)
         && run.Adapter.InputSequenceForTesting == run.Input && CanShowInertiaPreview(run);
 
     private void ReserveInertiaFrame(PanInertiaRun run)
@@ -304,10 +316,11 @@ public sealed partial class MapControl
         if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
         {
             var size = new SizeD(Bounds.Width, Bounds.Height);
+            var snapshot = CurrentPreviewOverlay(run.Snapshot) ?? run.Snapshot;
             return SendCompositionPacket(PresentationImages.CreateBackground(), run.BackgroundIdentity,
-                default, default, target, null, run.Snapshot.Attribution,
+                default, default, target, snapshot.Overlays.Count > 0 ? snapshot : null, snapshot.Attribution,
                 new(target.Camera.CenterWorld, target.Camera.Zoom, size, target.Metrics.DeviceScale),
-                inputSnapshot: run.Snapshot, inputVisualCenter: center,
+                inputSnapshot: snapshot, inputVisualCenter: center,
                 drawEligibility: eligibility, recordInertiaDrawn: run.RecordDrawn,
                 inertiaBackground: run.Background);
         }
@@ -408,7 +421,7 @@ public sealed partial class MapControl
         var noOp = false;
         var canceledAtCommittedCamera = canRestoreCanceledPan && run.Adapter.IsInputEnabled
             && run.Adapter.InputSequenceForTesting == run.Input
-            && ReferenceEquals(run.Adapter.SnapshotForTesting, run.Snapshot)
+            && run.Adapter.SnapshotForTesting is { } current && run.Snapshot.SameMapPosition(current)
             && run.Adapter.HasOutstandingPanBufferSubmission;
         try
         {
@@ -437,6 +450,7 @@ public sealed partial class MapControl
                     var result = run.Adapter.RequestConditionalPanRelease(new(run.Initial.Version, camera),
                         () => IsCurrentInertia(run) && run.Ending);
                     applied = result is { Outcome: ConditionalCameraOutcome.Applied };
+                    if (release is not null) release.Applied = applied;
                     noOp = result is { Outcome: ConditionalCameraOutcome.NoOp };
                 }
             }

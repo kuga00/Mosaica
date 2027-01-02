@@ -110,24 +110,26 @@ internal sealed class MapLoadDrawTicket(
     private bool _failed;
     private bool _reported;
     private int _drawPosted;
-    private PresentationPacket? _packet;
-
-    internal void Bind(PresentationPacket packet) => _packet = packet;
-    internal bool Matches(PresentationPacket packet) => ReferenceEquals(_packet, packet);
     internal void Commit() { _committed = true; TryReport(); }
     internal void Drawn() => PostDraw(true);
     internal void DrawFailed() => PostDraw(false);
 
+    internal Action? CaptureSuccessfulDraw() => CaptureDraw(success: true);
+
     private void PostDraw(bool success)
     {
-        if (success && failures is null) return;
-        if (Interlocked.Exchange(ref _drawPosted, 1) != 0) return;
-        Dispatcher.UIThread.Post(() =>
+        if (CaptureDraw(success) is { } reportDraw) Dispatcher.UIThread.Post(reportDraw);
+    }
+
+    private Action? CaptureDraw(bool success)
+    {
+        if (success && failures is null || Interlocked.Exchange(ref _drawPosted, 1) != 0) return null;
+        return () =>
         {
             _succeeded = success;
             _failed = !success;
             TryReport();
-        });
+        };
     }
 
     private void TryReport()

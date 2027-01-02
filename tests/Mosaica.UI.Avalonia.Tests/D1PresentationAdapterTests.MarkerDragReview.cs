@@ -47,7 +47,7 @@ public sealed partial class D1PresentationAdapterTests
                 var replacement = ContinuationMarker(8);
                 f.Model.UpdateOverlay(replacement);
                 await Eventually(() => ReferenceEquals(f.Adapter.SnapshotForTesting, f.Model.Snapshot) && f.Control.Zoom == 3);
-                Assert.Null(f.Control.PanPreviewImageForTesting);
+                Assert.NotEqual(camera.Zoom, Assert.IsType<PanPreviewImage>(f.Control.PanPreviewImageForTesting).Viewport.Camera.Zoom);
                 Assert.NotSame(f.Model.Snapshot.Overlays, f.Control.AdapterAcceptedSnapshotForTesting!.Overlays);
                 await Eventually(() => { f.Render(); return entered.Task.IsCompleted; });
                 var worker = Assert.IsAssignableFrom<Task>(f.Control.SeparatedFrameTaskForTesting);

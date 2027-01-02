@@ -181,7 +181,7 @@ public sealed partial class MapControl
     private void TrySendInheritedInertiaWheelPreview(CompositionHold hold, MapSnapshot snapshot)
     {
         if (Volatile.Read(ref _inertiaWheelSource) is { FirstInput: { } first }
-            && snapshot.InputOriginSequence is { } origin && first <= origin && origin < hold.Input
+            && hold.Adapter.ResolvedInputOf(snapshot) is { } origin && first <= origin && origin < hold.Input
             && !(_adapterAcceptedSnapshot is { } accepted && SameHoldSnapshot(accepted, snapshot)))
             TrySendInertiaWheelPreview(hold.Adapter, snapshot, hold.Input);
     }
@@ -200,7 +200,8 @@ public sealed partial class MapControl
             global::Avalonia.Threading.Dispatcher.UIThread.Post(() => TrySendInertiaWheelPreview(adapter, snapshot, sequence));
             return;
         }
-        if (source.SentCamera == snapshot.Camera) return;
+        if (source.SentCamera == snapshot.Camera
+            && ReferenceEquals(source.LastPlacementBase?.InputSnapshot?.Overlays, snapshot.Overlays)) return;
         // The accepted frame is not where inertia left the map: never let the
         // wheel early image place it in this hold.
         ClearWheelEarlyImage();
@@ -229,8 +230,7 @@ public sealed partial class MapControl
         var dpi = GetRenderScaling();
         if (packet.Position.LogicalSize != size || packet.Position.DeviceScale != dpi
             || (packet.InputSnapshot ?? packet.Overlay) is not { } basis
-            || !ReferenceEquals(basis.Content, current.Content) || !ReferenceEquals(basis.Overlays, current.Overlays)
-            || basis.Viewport != current.Viewport || !basis.VisibleSourceIds.SequenceEqual(current.VisibleSourceIds)
+            || !basis.SameMapPreviewInputs(current)
             || size.Width <= 0 || size.Height <= 0) return false;
         var target = new ViewportSnapshot(new CameraState(WebMercator.Project(camera.Center), camera.Zoom, 0, Insets.Zero),
             new ViewportMetrics(size, dpi));
@@ -246,8 +246,9 @@ public sealed partial class MapControl
             || !double.IsFinite(destination.Height) || destination.Width <= 0 || destination.Height <= 0
             || !PreviewIntersectsViewport(new Rect(destination.X, destination.Y, destination.Width, destination.Height),
                 new Size(size.Width, size.Height))) return false;
-        // A separate overlay pass moves with the raster, as in the wheel early
-        // image; a pan preview already carries its overlays in the raster.
+        // A changed marker list is projected at the stopped camera before applying the wheel transform.
+        if (!ReferenceEquals(basis.Overlays, current.Overlays))
+            packet = (packet with { InputSnapshot = current }).WithOverlay(current.Overlays.Count > 0 ? current : null);
         WheelOverlayTransform? wheelOverlay = null;
         if (packet.Overlay is not null)
         {

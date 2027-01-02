@@ -158,7 +158,7 @@ public sealed partial class D1PresentationAdapterTests
         return bitmap.GetPixel(x, y);
     }
 
-    private static MapContent CreateBackgroundFillContent(string color)
+    internal static MapContent CreateBackgroundFillContent(string color)
     {
         var context = StyleDocumentContext.Load(Encoding.UTF8.GetBytes(
             $$"""

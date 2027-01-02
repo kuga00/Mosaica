@@ -108,6 +108,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     private bool _sessionContentReuseEligible;
     private bool _forceSetContentAfterFailedApply;
     private ulong? _activeApplyRevision;
+    private ulong _rasterRevisionFloor;
     private long _applyAttempt;
     private bool _hasOutstandingPanBufferSubmission;
     private long? _committedPanViewportGeneration;
@@ -275,10 +276,28 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         }
     }
 
+    // An overlay change can replace the input's snapshot before it is applied. The
+    // later snapshot has no origin, but still shows the camera this input resolved to.
     private static bool ImageOriginMatches(MapSnapshot snapshot, HostingInputOriginResult result) =>
-        TryReadOrigin(snapshot, out var origin) && origin.InputSequence == result.InputSequence
-        && snapshot.Revision == result.Revision && snapshot.Camera == result.Camera
-        && snapshot.Viewport == result.Viewport;
+        (TryReadOrigin(snapshot, out var origin)
+            ? origin.InputSequence == result.InputSequence && snapshot.Revision == result.Revision
+            : snapshot.Revision > result.Revision)
+        && snapshot.Camera == result.Camera && snapshot.Viewport == result.Viewport;
+
+    // The input whose camera this snapshot shows, also after an overlay change replaced it.
+    internal ulong? ResolvedInputOf(MapSnapshot snapshot)
+    {
+        lock (_gate)
+            return snapshot.InputOriginSequence ?? (_lastModelChange is { } last && snapshot.Revision > last.Revision
+                && snapshot.Camera == last.Camera && snapshot.Viewport == last.Viewport ? last.Sequence : null);
+    }
+
+    private bool AppliesCurrentImageInputLocked(MapSnapshot snapshot) => ResolvedInputOf(snapshot) == _inputSequence;
+
+    internal bool AppliesCurrentImageInput(MapSnapshot snapshot)
+    {
+        lock (_gate) return AppliesCurrentImageInputLocked(snapshot);
+    }
 
     private void HandleImageInputResult(HostingInputOriginResult result)
     {
@@ -291,6 +310,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             {
                 // Display eligibility can already be revoked by apply, while
                 // the immutable Single still needs its matching input result.
+            }
+            else if (result.Outcome == HostingInputOriginOutcome.Superseded && _imageAppliedSnapshot is null
+                && _imageInputResult is { } changed && changed.Revision == result.Revision)
+            {
+                // The input did change the map. Apply decides whether its replacement keeps the camera.
             }
             else if (result.Outcome != HostingInputOriginOutcome.Changed
                 || (_imageInputResult is { } prior && prior != result)
@@ -443,14 +467,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (_disposed || _unavailable || !_attached || _stopped
             || _imageInputState != ImageInputState.Changed
             || _imageInputResult is not { } result || result.InputSequence != _inputSequence
-            || target is null || !ReferenceEquals(target, _snapshot)
+            || target is null || !(compositionWheel ? IsRasterSnapshotCurrentLocked(target) : ReferenceEquals(target, _snapshot))
             || !ImageOriginMatches(target, result) || accepted is null
             || target.Viewport.Width != visible.Width || target.Viewport.Height != visible.Height)
             return false;
-        if (forDragContinuation) return accepted.SamePreviewInputs(target);
+        if (forDragContinuation) return accepted.SameMapPreviewInputs(target);
         return ReferenceEquals(accepted.Content, target.Content)
-            && (compositionWheel ? ReferenceEquals(accepted.Overlays, target.Overlays)
-                : accepted.Overlays.Count == 0 && target.Overlays.Count == 0)
+            && (compositionWheel || accepted.Overlays.Count == 0 && target.Overlays.Count == 0)
             && accepted.Viewport == target.Viewport
             && accepted.VisibleSourceIds.SequenceEqual(target.VisibleSourceIds);
     }
@@ -462,8 +485,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             if (!TryGetImageTargetLocked(accepted, visible, out var target, forDragContinuation: forDragContinuation)
                 || !preview.IsDisplayEligible) return null;
+            // A press during a pending wheel follows the picture the compositor actually drew.
             if (forDragContinuation && target!.Overlays.Count != 0 && preview.Viewport.Camera.Zoom != target.Camera.Zoom)
-                return null; // Scaling the raster would also scale its baked markers.
+                return null;
             var viewport = CreateViewport(target!.Camera, target.Viewport);
             // Pixels keep their captured world origin. The target camera already
             // includes the pan, so replacing this origin with visualCenter would
@@ -541,8 +565,8 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         lock (_gate)
             return !_disposed && !_unavailable && !_stopped && _attached
-                && ReferenceEquals(snapshot, _snapshot)
-                && ReferenceEquals(snapshot, _imageAppliedSnapshot)
+                && IsRasterSnapshotCurrentLocked(snapshot)
+                && _imageAppliedSnapshot is not null
                 && _imageInputState == ImageInputState.Changed
                 && _imageInputResult is { } result && result.InputSequence == _inputSequence
                 && ImageOriginMatches(snapshot, result) && eligibility.IsEligible;
@@ -646,6 +670,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 && (_lastModelChange is not { } last || result.Revision >= last.Revision))
                 _lastModelChange = (result.InputSequence, result.Revision, result.Camera, result.Viewport);
             if (_disposed || _unavailable || !_attached || _stopped || result.InputSequence != _inputSequence) return;
+            if (result.Outcome == HostingInputOriginOutcome.Superseded
+                || result.Outcome is HostingInputOriginOutcome.NoOp or HostingInputOriginOutcome.Rejected
+                    && _lastModelChange is null && _lastSuccessfullyAppliedSnapshot is null)
+            {
+                PostHoldInputUnresolved(result.InputSequence);
+                return;
+            }
             switch (result.Outcome)
             {
                 case HostingInputOriginOutcome.Changed:
@@ -673,8 +704,12 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         });
     }
 
+    private void PostHoldInputUnresolved(ulong sequence) =>
+        Dispatcher.UIThread.Post(() => _control.OnHoldInputUnresolved(this, sequence));
+
     protected override void OnHostingInputOriginCallbackFailure(ulong inputSequence)
     {
+        PostHoldInputUnresolved(inputSequence);
         _control.RetireFailedPressInput(this, inputSequence);
         var lossCount = 0L;
         lock (_gate)
@@ -1008,8 +1043,17 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         lock (_gate)
             return _panBufferGeneration == candidate.Identity.SessionGeneration
                 && candidate.Identity.IsComplete
-                && candidate.Identity.SnapshotRevision == _acceptedRevision;
+                && IsPanRasterCurrentLocked(candidate);
     }
+
+    internal bool IsPanRasterCurrent(AdapterFrameCandidate candidate)
+    {
+        lock (_gate) return IsPanRasterCurrentLocked(candidate);
+    }
+
+    private bool IsPanRasterCurrentLocked(AdapterFrameCandidate candidate) =>
+        _snapshot is { } current && candidate.Snapshot.SameMapPosition(current)
+        && IsFrameCurrentLocked(candidate.Identity, requireRevision: false);
 
     internal void CompletePanBufferCandidate(long generation)
     {
@@ -1022,7 +1066,14 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal MultiSourceMapFrame? TryAcquireFrame() => TryAcquireFrameCandidate()?.Frame;
 
     internal readonly record struct AcquisitionRequest(
-        long Generation, long Submission, long Sequence, MapSnapshot Snapshot);
+        long Generation, long Submission, long Sequence, MapSnapshot Snapshot)
+    {
+        // The session issues a frame once per sequence. A marker-only snapshot
+        // does not make the same request worth another acquisition.
+        internal bool IsSameFrame(AcquisitionRequest? other) => other is { } request
+            && Generation == request.Generation && Submission == request.Submission && Sequence == request.Sequence
+            && Snapshot.SameMapPosition(request.Snapshot);
+    }
 
     internal AcquisitionRequest? GetAcquisitionRequest()
     {
@@ -1042,7 +1093,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             lock (_gate)
                 return _imageInputState == ImageInputState.Pending
-                    || _imageInputState == ImageInputState.Changed && !ReferenceEquals(_imageAppliedSnapshot, _snapshot);
+                    || _imageInputState == ImageInputState.Changed && (_imageAppliedSnapshot is not { } applied || !IsRasterSnapshotCurrentLocked(applied));
         }
     }
 
@@ -1052,13 +1103,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return !_disposed && !_unavailable && !_stopped && _attached && _inputSequence == input
                 && _imageInputState != ImageInputState.Suppressed
                 && (_activeApplyRevision is not null || _imageInputState == ImageInputState.Pending
-                    || !ReferenceEquals(_imageAppliedSnapshot, _snapshot));
+                    || (_imageAppliedSnapshot is not { } applied || !IsRasterSnapshotCurrentLocked(applied)));
     }
 
     internal bool RetryAcquisition(AcquisitionRequest request)
     {
         lock (_gate)
-            return GetAcquisitionRequest() == request
+            return request.IsSameFrame(GetAcquisitionRequest())
                 && _session.RetryFrameRequest(request.Generation, request.Submission, request.Sequence);
     }
 
@@ -1095,7 +1146,9 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         {
             if (_disposed || _unavailable || _stopped || _snapshot?.IsRunning != true || _content is null
                 || expectedRequest is not null && (_activeApplyRevision is not null
-                    || GetAcquisitionRequest() != expectedRequest))
+                    || GetAcquisitionRequest() is not { } live
+                    || live.Generation != expectedRequest.Value.Generation || live.Submission != expectedRequest.Value.Submission
+                    || live.Sequence != expectedRequest.Value.Sequence || !IsRasterSnapshotCurrentLocked(expectedRequest.Value.Snapshot)))
             {
                 rejectedBeforeSession = true;
                 return null;
@@ -1200,7 +1253,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     internal bool IsLoadObservationCurrent(MapSnapshot snapshot, long generation, long submission, long? sequence = null)
     {
         lock (_gate)
-            return !_disposed && !_unavailable && !_stopped && _attached && ReferenceEquals(_snapshot, snapshot)
+            return !_disposed && !_unavailable && !_stopped && _attached && IsRasterSnapshotCurrentLocked(snapshot)
                 && _session.GetFrameRequest() is { } current && current.Generation == generation
                 && current.Submission == submission && (sequence is null || sequence == current.Sequence);
     }
@@ -1245,6 +1298,47 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 && _session.InvalidationSequence == identity.InvalidationSequence;
     }
 
+    internal bool IsSeparatedRasterCurrent(AdapterFrameIdentity identity)
+    {
+        lock (_gate)
+            return IsRasterRevisionCurrentLocked(identity.SnapshotRevision)
+                && IsFrameCurrentLocked(identity, requireRevision: false)
+                && _session.InvalidationSequence == identity.InvalidationSequence;
+    }
+
+    private bool IsRasterRevisionCurrentLocked(ulong revision) =>
+        revision >= _rasterRevisionFloor && revision <= _acceptedRevision;
+
+    internal bool MatchesRasterInput(MapSnapshot snapshot, HostingInputOriginResult result)
+    {
+        lock (_gate)
+            return result.Revision >= _rasterRevisionFloor && result.Revision <= snapshot.Revision
+                && snapshot.Camera == result.Camera && snapshot.Viewport == result.Viewport
+                && IsRasterSnapshotCurrentLocked(snapshot);
+    }
+
+    internal bool IsRasterSnapshotCurrent(MapSnapshot snapshot)
+    {
+        lock (_gate) return IsRasterSnapshotCurrentLocked(snapshot);
+    }
+
+    private bool IsRasterSnapshotCurrentLocked(MapSnapshot snapshot) =>
+        ReferenceEquals(snapshot, _snapshot)
+        || _snapshot is { } current && snapshot.Revision >= _rasterRevisionFloor && snapshot.Revision < current.Revision
+            && snapshot.SameMapPosition(current) && ReferenceEquals(snapshot.Attribution, current.Attribution);
+
+    internal AdapterFrameCandidate RefreshRasterSnapshot(AdapterFrameCandidate candidate)
+    {
+        lock (_gate)
+        {
+            if (_snapshot is not { } latest || ReferenceEquals(candidate.Snapshot, latest)
+                || !IsRasterSnapshotCurrentLocked(candidate.Snapshot)
+                || !IsFrameCurrentLocked(candidate.Identity, requireRevision: false))
+                return candidate;
+            return candidate with { Snapshot = latest, Identity = candidate.Identity with { SnapshotRevision = latest.Revision } };
+        }
+    }
+
     internal bool IsFrameCurrentWithNewerData(AdapterFrameCandidate candidate)
     {
         lock (_gate)
@@ -1256,17 +1350,19 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
     {
         lock (_gate)
         {
-            if (!IsFrameCurrentLocked(identity) || _snapshot is not { } snapshot) return false;
+            if (!IsRasterRevisionCurrentLocked(identity.SnapshotRevision)
+                || !IsFrameCurrentLocked(identity, requireRevision: false)
+                || _snapshot is not { } snapshot) return false;
             return viewportCamera.Zoom == snapshot.Camera.Zoom
                 && viewportCamera.BearingDegrees == 0
                 && viewportCamera.PaddingLogical == Insets.Zero;
         }
     }
 
-    private bool IsFrameCurrentLocked(AdapterFrameIdentity identity)
+    private bool IsFrameCurrentLocked(AdapterFrameIdentity identity, bool requireRevision = true)
     {
         if (_disposed || _unavailable || _stopped || !_attached || _snapshot?.IsRunning != true
-            || _content is null || _acceptedRevision != identity.SnapshotRevision
+            || _content is null || requireRevision && _acceptedRevision != identity.SnapshotRevision
             || _sessionGeneration != identity.SessionGeneration
             || _session.SubmissionRevision != identity.SubmissionRevision)
         {
@@ -1430,8 +1526,13 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             return;
         }
 
-        if (!ReferenceEquals(SnapshotForTesting, snapshot)) _control.ClearPendingPanCenter();
-        _control.InvalidateWheelFrameAcquisitionForSnapshot(snapshot);
+        // Keep the session submission and in-flight pixels across overlay-only revisions.
+        var preserveRaster = SnapshotForTesting is { IsRunning: true, Content: not null } prior
+            && ReferenceEquals(prior, LastSuccessfullyAppliedSnapshot) && prior.SameMapPosition(snapshot)
+            && ReferenceEquals(prior.Attribution, snapshot.Attribution)
+            && !ReferenceEquals(prior.Overlays, snapshot.Overlays);
+        if (!preserveRaster && !ReferenceEquals(SnapshotForTesting, snapshot)) _control.ClearPendingPanCenter();
+        if (!preserveRaster) _control.InvalidateWheelFrameAcquisitionForSnapshot(snapshot);
         if (!IsCurrentApply(applyAttempt)) return;
         _control.RetireTemporaryPanPreviewForAppliedSnapshot(snapshot);
         if (!IsCurrentApply(applyAttempt)) return;
@@ -1459,20 +1560,26 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                 forceSetContentAfterFailure, panBufferActive);
             requestKey = TakePendingR0RequestKeyLocked(snapshot, out originLoss);
             correlation = ResolveR0SubmissionCorrelationLocked(snapshot, requestKey);
-            RevokeImageDisplayLocked();
-            _imageAppliedSnapshot = null;
-            if (_drawnMapping is { } held && (!SameMappingInputs(held.Accepted, snapshot)
-                || !TryReadOrigin(snapshot, out var heldOrigin) || heldOrigin.InputSequence != _inputSequence))
-                ClearDrawnMappingLocked();
-            if (_previewContext is { } previewContext && (!SameMappingInputs(previewContext.Accepted, snapshot)
-                || !TryReadOrigin(snapshot, out var previewOrigin) || previewOrigin.InputSequence != _inputSequence))
-                ClearPreviewDrawnMappingLocked();
-            if (!TryReadOrigin(snapshot, out var imageOrigin)
-                || (_imageInputResult is { } imageResult && snapshot.Revision >= imageResult.Revision
-                    && !ImageOriginMatches(snapshot, imageResult)))
-                SuppressImageInputLocked();
+            // An applied wheel origin still proves the same placement after an overlay apply.
+            if (!preserveRaster)
+            {
+                RevokeImageDisplayLocked();
+                _imageAppliedSnapshot = null;
+                if (_drawnMapping is { } held && (!SameMappingInputs(held.Accepted, snapshot)
+                    || !TryReadOrigin(snapshot, out var heldOrigin) || heldOrigin.InputSequence != _inputSequence))
+                    ClearDrawnMappingLocked();
+                if (_previewContext is { } previewContext && (!SameMappingInputs(previewContext.Accepted, snapshot)
+                    || !TryReadOrigin(snapshot, out var previewOrigin) || previewOrigin.InputSequence != _inputSequence))
+                    ClearPreviewDrawnMappingLocked();
+                if (_imageInputResult is { } imageResult
+                    ? snapshot.Revision >= imageResult.Revision && !ImageOriginMatches(snapshot, imageResult)
+                    : !TryReadOrigin(snapshot, out _))
+                    SuppressImageInputLocked();
+            }
             if (!ReferenceEquals(_snapshot?.Content, snapshot.Content) || _snapshot?.Viewport != snapshot.Viewport)
                 _control.ClearWheelEarlyImage();
+            if (!equal && (!preserveRaster || !_control.CanRefreshRaster))
+                _rasterRevisionFloor = snapshot.Revision;
             _acceptedRevision = snapshot.Revision;
             _snapshot = snapshot;
             _content = snapshot.Content;
@@ -1481,8 +1588,11 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             // Keep it synchronized regardless of whether instrumentation has
             // outstanding correlation records.
             _lastInputViewport = snapshot.Viewport;
-            _panBufferGeneration = null;
-            _committedPanViewportGeneration = null;
+            if (!preserveRaster)
+            {
+                _panBufferGeneration = null;
+                _committedPanViewportGeneration = null;
+            }
             attached = _attached;
             if (!snapshot.IsRunning || snapshot.Content is null)
             {
@@ -1497,7 +1607,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
         if (!IsCurrentApply(applyAttempt)) return;
         if (appliedCamera) _control.ObserveStyleCamera(this, snapshot.Camera);
         var viewport = PanBufferViewport.Create(snapshot);
-        _session.SetViewportWithCorrelation(viewport, correlation, renewPresentation);
+        if (!preserveRaster) _session.SetViewportWithCorrelation(viewport, correlation, renewPresentation);
         if (!IsCurrentApply(applyAttempt)) return;
 
         if (snapshot.Content is null)
@@ -1529,7 +1639,7 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             && ReferenceEquals(acceptedSnapshot.Attribution, snapshot.Attribution);
         var setContentRequired = forceSetContentAfterFailure
             || sessionContentRetired
-            || (!equal && !overlayOnly)
+            || (!equal && !overlayOnly && !preserveRaster)
             || !ReferenceEquals(previousContent, snapshot.Content);
         var skipSetContent = false;
         lock (_gate)
@@ -1607,23 +1717,26 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
                     _lastSuccessfullyAppliedSnapshot = snapshot;
                     _sessionContentReuseEligible = true;
                     _forceSetContentAfterFailedApply = false;
-                    _hasOutstandingPanBufferSubmission = false;
+                    if (!preserveRaster) _hasOutstandingPanBufferSubmission = false;
                 }
                 // Publish only after camera/property/session callbacks completed.
                 // A reentrant newer Apply/input cannot revive an old target.
                 if (ReferenceEquals(_snapshot, snapshot) && _attached && !_stopped
-                    && TryReadOrigin(snapshot, out var imageOrigin)
-                    && imageOrigin.InputSequence == _inputSequence
+                    && AppliesCurrentImageInputLocked(snapshot)
                     && _imageInputState != ImageInputState.Suppressed)
                     _imageAppliedSnapshot = snapshot;
                 RetireHeldMappingIfAlignedLocked();
             }
             if (IsCurrentApply(applyAttempt) && ReferenceEquals(SnapshotForTesting, snapshot))
-                _control.OnHoldApplyCompleted(this, snapshot);
-            if (IsCurrentApply(applyAttempt) && TryReadOrigin(snapshot, out var appliedOrigin))
             {
-                _control.TrySendInertiaWheelPreview(this, snapshot, appliedOrigin.InputSequence);
-                _control.TrySendWheelEarlyImageAfterApply(this, snapshot, appliedOrigin.InputSequence);
+                _control.OnHoldApplyCompleted(this, snapshot);
+                if (preserveRaster && IsCurrentApply(applyAttempt)) _control.RefreshWheelOverlayAfterApply();
+            }
+            if (IsCurrentApply(applyAttempt) && AppliesCurrentImageInput(snapshot))
+            {
+                var input = InputSequenceForTesting;
+                _control.TrySendInertiaWheelPreview(this, snapshot, input);
+                _control.TrySendWheelEarlyImageAfterApply(this, snapshot, input);
             }
         }
         else
@@ -1711,7 +1824,6 @@ internal sealed class AvaloniaMapPresentationAdapter : HostingInputOriginPartici
             && previous is { IsRunning: true, Content: not null }
             && ReferenceEquals(previous.Content, snapshot.Content)
             && ReferenceEquals(_sessionConfiguredContent, snapshot.Content)
-            && ReferenceEquals(previous.Overlays, snapshot.Overlays)
             && (previous.Camera != snapshot.Camera || previous.Viewport != snapshot.Viewport);
     }
 
@@ -2411,6 +2523,12 @@ public sealed partial class MapControl
     internal AcceptedFrameLifetime? AdapterFrameLifetimeForTesting => _adapterFrameOwner;
     internal OverlayDrawOperation? AdapterOverlayOperationForTesting => _adapterOverlayOperation;
     internal AdapterFrameIdentity? AdapterFrameIdentityForTesting => _adapterFrameIdentity;
+    // Composited frames carry a load ticket with the pixels across overlay updates.
+    internal bool CanRefreshRaster => HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting
+        || _adapterFrameIdentity is { IsComplete: true }
+        || _isPanning || _touchDisplay is not null || _compositionHold is not null
+        || _panPreviewImage is not null || _wheelAcquisitionTarget is not null;
+
     internal MapSnapshot? AdapterAcceptedSnapshotForTesting => _adapterAcceptedSnapshot;
     internal bool IsAttachedToVisualTreeForTesting => this.IsAttachedToVisualTree();
     internal bool PanPreviewActiveForTesting => _panPreviewImage is not null;
@@ -2711,10 +2829,10 @@ public sealed partial class MapControl
             && _isPanning
             && candidate is not null
             && candidate.Identity.IsComplete
-            && candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
             && candidate.Frame.Viewport.Camera.Zoom == _panPreviewImage.Viewport.Camera.Zoom
             && (_presentationAdapter!.IsPanBufferCandidate(candidate)
-                || (candidate.Frame.Viewport == _panPreviewImage.Viewport
+                || (candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
+                    && candidate.Frame.Viewport == _panPreviewImage.Viewport
                     && (candidateTraceContext is { } currentTrace1
                         ? IsFrameCurrentWithTrace(candidate.Identity, currentTrace1)
                         : _presentationAdapter.IsFrameCurrent(candidate.Identity)))))
@@ -2855,6 +2973,15 @@ public sealed partial class MapControl
         {
             if (_isPanning)
             {
+                // The old drag pixels can stay visible while a complete programmatic
+                // camera change prepares its own raster for selection on release.
+                if (candidate is { Snapshot.InputOriginSequence: null } pending
+                    && pending.Frame.Viewport.Camera.Zoom != _panPreviewImage.Viewport.Camera.Zoom
+                    && TryStartImageFrame(pending, forceSingle: true))
+                {
+                    RenderRetainedOrPanPreview(context);
+                    return true;
+                }
                 retainOlderPreview = true;
                 decisionReason = FrameTracePreviewReason.Panning;
             }
@@ -2926,7 +3053,6 @@ public sealed partial class MapControl
             if (CanUseInertiaPanBuffer(run) && _panBufferWork is null
                 && run.BufferGeneration == candidate.Identity.SessionGeneration
                 && candidate.Identity.IsComplete
-                && candidate.Identity.SnapshotRevision == _adapterFrameIdentity?.SnapshotRevision
                 && candidate.Frame.Viewport.Camera.Zoom == run.Basis.Camera.Zoom
                 && run.Adapter.IsPanBufferCandidate(candidate))
                 StartPanBufferGeneration(candidate, CreateFrameTraceContext(candidate.Identity));
@@ -2951,6 +3077,8 @@ public sealed partial class MapControl
         FrameTraceContext? candidateTraceContext, SeparatedFrameWork? separated = null, bool touchOnly = false)
     {
         var touch = touchOnly ? _touchDisplay : null;
+        var frameOrigin = candidate.Snapshot.InputOriginSequence;
+        candidate = _presentationAdapter!.RefreshRasterSnapshot(candidate);
         bool TouchCurrent() => !touchOnly || touch is not null && IsCurrentTouchCandidate(touch, candidate);
         void RenderFallback()
         {
@@ -3010,7 +3138,6 @@ public sealed partial class MapControl
                     FrameTraceSink);
                 if (CompatibleInertiaRelease() is { } release && IsInertiaFinalFrame(release, candidate.Snapshot))
                     presentation.FinalInertiaFrameDrawn = () => ClearInertiaRelease(release);
-                lifetime.LoadTicket = presentation.LoadTicket = CreateLoadDrawTicket(candidate, lifetime);
             }
             catch
             {
@@ -3032,6 +3159,7 @@ public sealed partial class MapControl
             {
                 _adapterTransferInProgress = priorTransferState;
             }
+            candidate = _presentationAdapter!.RefreshRasterSnapshot(candidate);
             if (!TouchCurrent() || !CanAdmitAdapterFrame(candidate, candidateTraceContext)
                 || separated is not null && !IsSeparatedWorkCurrent(separated))
             {
@@ -3058,6 +3186,8 @@ public sealed partial class MapControl
                 RenderFallback();
                 return true;
             }
+            // A reentrant overlay apply may have advanced the candidate during pre-transfer.
+            lifetime.LoadTicket = presentationOperation.LoadTicket = CreateLoadDrawTicket(candidate, lifetime);
             owner ??= new FrameDrawOperation(separated!.TakeOwner());
             var candidateOverlay = CreateAdapterOverlay(candidate.Snapshot);
             var previous = _adapterDrawOperation;
@@ -3112,7 +3242,7 @@ public sealed partial class MapControl
                 RecordFrameTrace(transferTrace.Event(FrameTraceStage.Transfer, FrameTraceReason.Started));
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
-                if (!SendCompositionFrame(lifetime, candidate.Snapshot, newCandidate: true))
+                if (!SendCompositionFrame(lifetime, candidate.Snapshot, newCandidate: true, frameOrigin: frameOrigin))
                     throw new InvalidOperationException("Candidate images were not ready for composition.");
                 presentationOperation.Dispose();
             }
@@ -3258,8 +3388,8 @@ public sealed partial class MapControl
             if (HasCompositionPresentationForTesting && !DirectAdapterFramesForTesting)
             {
                 if (KeepsInertiaWheelHold()) return;
-                if (_adapterAcceptedSnapshot is { Overlays.Count: > 0 }
-                    && (_compositionPacket?.WheelOverlay is not null || _wheelRetainedInputPacket is not null))
+                if (_compositionPacket?.WheelOverlay is not null
+                    || _adapterAcceptedSnapshot is { Overlays.Count: > 0 } && _wheelRetainedInputPacket is not null)
                 {
                     RetryPendingWheelOverlayPreview();
                     if (KeepCurrentWheelOverlayPreview(lifetime)) return;
@@ -3378,7 +3508,7 @@ public sealed partial class MapControl
             if (reference is null) return PanPreviewCaptureResult.Deferred;
             var accepted = _adapterAcceptedSnapshot;
             if (accepted is not null && _presentationAdapter?.SnapshotForTesting is { } current
-                && !accepted.SamePreviewInputs(current))
+                && !accepted.SameMapPreviewInputs(current))
                 return PanPreviewCaptureResult.Deferred;
             InvalidatePanBufferGeneration();
             var display = _presentationAdapter?.TryGetReadyImageDisplay(reference, accepted, Bounds.Size);
@@ -3485,7 +3615,7 @@ public sealed partial class MapControl
         && _presentationMode == MapPresentationMode.AdapterLive
         && _presentationAdapter is { } adapter
         && adapter.IsFrameCurrentForPreview(identity, sourceCamera)
-        && adapter.IsSeparatedFrameCurrent(identity)
+        && adapter.IsSeparatedRasterCurrent(identity)
         && _temporaryPreviewBounds == Bounds.Size && _temporaryPreviewScale == GetRenderScaling();
 
     private bool PanPreviewIntersects(PanPreviewImage preview, LngLat desiredCenter)
@@ -3618,7 +3748,7 @@ public sealed partial class MapControl
     {
         if (_panPreviewImage is not { } preview || _panPreviewCandidateIdentity is not null) return PressPreviewPreparation.Ready;
         if (preview.InputSnapshot is { } basis && _presentationAdapter?.SnapshotForTesting is { } current
-            && !basis.SamePreviewInputs(current))
+            && !basis.SameMapPreviewInputs(current))
         {
             ClearPanPreview(preserveSingle: true);
             return PressPreviewPreparation.Ready;
@@ -3750,20 +3880,29 @@ public sealed partial class MapControl
             else
             {
                 var run = _panInertia is { Ending: false } active ? active : null;
+                var destination = new PresentationRect(imageRect.X, imageRect.Y, imageRect.Width, imageRect.Height);
+                var raster = preview.RasterBounds;
+                var target = CompositionTargetFromImage(preview.Viewport, destination,
+                    new(raster.X, raster.Y, raster.Width, raster.Height), new(Bounds.Width, Bounds.Height));
+                var overlay = CurrentPreviewOverlay(preview.InputSnapshot ?? _adapterAcceptedSnapshot);
+                var plan = PresentationPacket.PrepareOverlay(overlay, target);
+                var markers = ReferenceEquals(overlay?.Overlays, _adapterAcceptedSnapshot?.Overlays)
+                    ? _adapterAcceptedOverlayImages : SkiaMarkerAdornments.CaptureImages(overlay?.Overlays);
                 Action? recordDrawn = null;
                 if (run is not null)
                 {
-                    var target = GetInputViewport();
-                    var destination = new PresentationRect(imageRect.X, imageRect.Y, imageRect.Width, imageRect.Height);
                     recordDrawn = () =>
                     {
                         if (PresentationImages.TryCreate(preview) is not { } images) return;
-                        run.RecordDirect(desired, target, images, new(0, 0, images.Geometry.Width, images.Geometry.Height), destination);
+                        run.RecordDirect(desired, target, images, new(0, 0, images.Geometry.Width, images.Geometry.Height),
+                            destination, overlay: overlay, plan: plan, markers: markers);
                     };
                 }
                 operation = new PanPreviewDrawOperation(preview, offset, Bounds.Size,
                     traceContext, FrameTraceSink, display, mapping, GetInertiaPacketEligibility(),
-                    recordDrawn, run?.Background);
+                    recordDrawn, run?.Background, overlay is { Overlays.Count: > 0 }
+                        ? canvas => PresentationRenderer.RenderOverlay(overlay, plan, markers, canvas)
+                        : null);
                 (PanPreviewCustomSinkForTesting ?? context.Custom)(operation);
             }
             if (traceContext is { } successTrace)

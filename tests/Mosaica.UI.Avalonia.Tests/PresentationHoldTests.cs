@@ -106,7 +106,11 @@ public sealed partial class PresentationHandlerTests
         var released = new List<long>();
         var handler = HoldHandler(released);
         var a = Packet(1, MapA, OverlayA);
-        var other = Packet(4, MapB, OverlayB); // different map inputs
+        var other = Packet(4, MapB, OverlayB);
+        var source = other.Overlay!;
+        var content = D1PresentationAdapterTests.CreateBackgroundFillContent("#000000");
+        other = other with { Overlay = MapSnapshot.Create(source.Revision, source.IsRunning, source.Camera,
+            source.Viewport, content, source.VisibleSourceIds, source.Attribution, source.Overlays) };
         try
         {
             handler.Apply(new PresentationMessage(a.Stamp, a));
@@ -123,7 +127,12 @@ public sealed partial class PresentationHandlerTests
             AssertPixels(handler, MapA, OverlayA);
             handler.Apply(HoldEmpty(6, Hold(2, b)));
             AssertPixels(handler, MapA, OverlayA);
-            var changed = other with { Stamp = new(7, 7) };
+            var markerOnly = Packet(7, MapA, OverlayB);
+            handler.Apply(InHold(markerOnly, 2));
+            Assert.True(handler.HasStandIn);
+            Assert.DoesNotContain(2L, released);
+            AssertPixels(handler, MapA, OverlayA);
+            var changed = other with { Stamp = new(8, 8) };
             handler.Apply(InHold(changed, 2));
             Assert.Contains(2L, released);
             Assert.False(handler.HasStandIn);

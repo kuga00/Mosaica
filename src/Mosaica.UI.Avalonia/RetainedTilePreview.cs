@@ -72,10 +72,9 @@ public sealed partial class MapControl
             return false;
         var snapshot = work.Candidate.Snapshot;
         if (snapshot.Content is not { } content || content.Sources.Count != 1
-            || snapshot.Overlays.Count != 0
+            || DirectAdapterFramesForTesting && CurrentPreviewOverlay(snapshot) is { Overlays.Count: > 0 }
             || content.Style.Style.Layers.Any(layer => layer.Type == StyleLayerType.Symbol)
-            || !ReferenceEquals(snapshot, adapter.SnapshotForTesting)
-            || !adapter.IsFrameCurrent(work.Candidate.Identity)) return false;
+            || !adapter.IsPanRasterCurrent(work.Candidate)) return false;
         using var frameReference = work.Lifetime.TryAcquirePresentationReference();
         if (frameReference is null) return false;
         var target = GetInputViewport();
@@ -99,7 +98,7 @@ public sealed partial class MapControl
                 if (acquired is null) return false;
             }
             if (!work.IsValid || !ReferenceEquals(work, _panBufferWork)
-                || !adapter.IsFrameCurrent(work.Candidate.Identity)) return false;
+                || !adapter.IsPanRasterCurrent(work.Candidate)) return false;
             lock (_tilePreviewGate)
             {
                 if (acquired is not null)
@@ -126,7 +125,7 @@ public sealed partial class MapControl
                 }
                 displayedScene = _tilePreviewScene;
             }
-            if (!work.IsValid || !adapter.IsFrameCurrent(work.Candidate.Identity))
+            if (!work.IsValid || !adapter.IsPanRasterCurrent(work.Candidate))
             {
                 InvalidateTilePreviewDisplay();
                 return false;
@@ -173,6 +172,8 @@ public sealed partial class MapControl
     private bool RenderInertiaTileBasis(DrawingContext context, PanInertiaRun run)
     {
         if (run.TileBasis is not { } basis) return false;
+        if (DirectAdapterFramesForTesting && CurrentPreviewOverlay(run.Snapshot) is { Overlays.Count: > 0 })
+            return RenderPanPreview(context);
         var target = GetInputViewport();
         if (!RetainedImageTransform.TryCreate(basis.Source, target, out var transform)
             || !transform.Intersects(Bounds.Size)) return false;

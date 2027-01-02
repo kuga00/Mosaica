@@ -1734,7 +1734,7 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         // A drag may have already consumed the aligned submission for its preview.
         // Reopen frame acquisition on that submission without requesting another viewport.
         if (adapter.GetAcquisitionRequest() is { } request
-            && (request == _lastAcquisition || request == _lastWorkerRequest))
+            && (request.IsSameFrame(_lastAcquisition) || request.IsSameFrame(_lastWorkerRequest)))
             adapter.RetryAcquisition(request);
         RequestAdapterInvalidateSafe();
         return true;
@@ -1788,9 +1788,11 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         RetireIncompatibleLateSingles(snapshot, new ViewportMetrics(new SizeD(Bounds.Width, Bounds.Height), GetRenderScaling()));
         if (_touchBasis is not null && _presentationAdapter?.ReadTouchCameraBasis() is { } live
-            && !OwnsAppliedTouchSnapshot(live))
+            && !SyncTouchBasis(live))
             CancelTouch(releaseContacts: false);
-        if (_resumedDrag is { } resumed)
+        var overlayOnly = _presentationAdapter?.SnapshotForTesting is { } prior && prior.SameMapPosition(snapshot)
+            && !ReferenceEquals(prior.Overlays, snapshot.Overlays);
+        if (!overlayOnly && _resumedDrag is { } resumed)
         {
             if (MatchesResumedStop(resumed, snapshot))
             {
@@ -1801,9 +1803,14 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
         }
         CheckPressPresentationCompatibility(snapshot);
         if (_compositionHandler?.PressHold is { } press
-            && _presentationAdapter?.SnapshotForTesting is { } previous && snapshot.Camera != previous.Camera
-            && !press.OwnsAppliedCamera(snapshot.InputOriginSequence)) ClearPressPresentationHold();
+            && _presentationAdapter is { SnapshotForTesting: { } previous } adapter && snapshot.Camera != previous.Camera
+            && !press.OwnsAppliedCamera(adapter.ResolvedInputOf(snapshot))) ClearPressPresentationHold();
         if (Volatile.Read(ref _inertiaRelease) is { } hold && !hold.Matches(snapshot)) ClearInertiaRelease(hold);
+        if (overlayOnly)
+        {
+            _compositionHandler?.UpdateRetainedOverlays(snapshot);
+            return;
+        }
         var finalCameraPending = _panFinalFramePending && snapshot.Camera == _panFinalCamera;
         RetirePanPreviewForAppliedSnapshot(snapshot);
         if (finalCameraPending && _panPreviewImage is not null) _panFinalFramePending = true;
@@ -1819,13 +1826,13 @@ public sealed partial class MapControl : global::Avalonia.Controls.Control, IAsy
     {
         var prior = _panReleaseSnapshot;
         if (prior is not null && snapshot.IsRunning && snapshot.Camera == _panReleaseCamera
-            && prior.SamePreviewInputs(snapshot)) return;
+            && prior.SameMapPreviewInputs(snapshot)) return;
         if (prior is not null)
         {
             ClearPanPreview();
             return;
         }
-        if (_isPanning && _panPreviewImage?.InputSnapshot is { } basis && !basis.SamePreviewInputs(snapshot))
+        if (_isPanning && _panPreviewImage?.InputSnapshot is { } basis && !basis.SameMapPreviewInputs(snapshot))
         {
             ClearPanPreview(preserveSingle: true);
             _panPreviewCaptureAttempted = false;

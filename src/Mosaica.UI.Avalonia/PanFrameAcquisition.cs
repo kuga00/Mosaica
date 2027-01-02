@@ -147,7 +147,7 @@ public sealed partial class MapControl
                 _failedAcquisition = work.Request;
                 _failedAcquisitionEpoch = work.Epoch;
                 // Do not retry a failed acquisition without a new request.
-                if (request != work.Request) return TryAcquirePanFrame(out candidate, panBufferOnly, resumed);
+                if (!work.Request.IsSameFrame(request)) return TryAcquirePanFrame(out candidate, panBufferOnly, resumed);
                 _acquisitionDisplayUnavailable = !CanDisplayAcquisitionPreview();
                 return true;
             }
@@ -162,14 +162,18 @@ public sealed partial class MapControl
                 return true;
             _frameAcquisition = null;
             Dispatcher.UIThread.ShutdownStarted -= work.Shutdown;
+            // Apply blocked this request before the session saw it: it can be tried again.
+            if (work.RejectedBeforeSession && work.Request.IsSameFrame(_lastAcquisition)) _lastAcquisition = null;
             var result = work.Take();
+            if (result is not null) result = adapter.RefreshRasterSnapshot(result);
             var current = work.IsValid && ReferenceEquals(adapter, work.Adapter)
                 && ReferenceEquals(work.Epoch, _panInteractionEpoch) && work.Panning == _isPanning
                 && Bounds.Size == work.Bounds && GetRenderScaling() == work.Scale
                 && request is { } latest && latest.Generation == work.Request.Generation
                 && latest.Submission == work.Request.Submission
-                && ReferenceEquals(latest.Snapshot, work.Request.Snapshot)
-                && result is not null && adapter.IsFrameCurrent(result.Identity)
+                && result is not null && (_isPanning && adapter.IsPanBufferCandidate(result)
+                    ? latest.Snapshot.SameMapPosition(work.Request.Snapshot)
+                    : adapter.IsRasterSnapshotCurrent(work.Request.Snapshot) && adapter.IsFrameCurrent(result.Identity))
                 && latest.Sequence == result.Identity.InvalidationSequence
                 && result.Frame.Viewport.Camera.Zoom == Zoom
                 && result.Frame.Viewport.Metrics.DeviceScale == work.Scale
@@ -201,7 +205,7 @@ public sealed partial class MapControl
             }
             request = adapter.GetAcquisitionRequest();
         }
-        if (request is not null && request == _failedAcquisition
+        if (request?.IsSameFrame(_failedAcquisition) == true
             && ReferenceEquals(_failedAcquisitionEpoch, _panInteractionEpoch))
         {
             _acquisitionDisplayUnavailable = !CanDisplayAcquisitionPreview();
@@ -210,7 +214,7 @@ public sealed partial class MapControl
         if (!inertiaPanBuffer && !resumedPanBuffer && !CanDisplayAcquisitionPreview()) return false;
         if (request is not { } next) return true;
         if (panBufferOnly && adapter.PanBufferGeneration != next.Generation) return true;
-        if (_lastAcquisition == next && ReferenceEquals(_lastAcquisitionEpoch, _panInteractionEpoch)) return true;
+        if (next.IsSameFrame(_lastAcquisition) && ReferenceEquals(_lastAcquisitionEpoch, _panInteractionEpoch)) return true;
         // One acquisition at a time: a running held job owns the slot.
         if (_heldFrameAcquisition is not null) return true;
         _lastAcquisition = next;
@@ -223,10 +227,12 @@ public sealed partial class MapControl
         {
             try
             {
-                if (acquisition.IsValid)
-                    acquisition.Store(adapter.TryAcquireRequestedCandidate(acquisition.Request, out _,
-                        panBufferOnly || resumed is not null || DirectAdapterFramesForTesting ? null
-                            : (frame, snapshot) => OfferLateFrame(acquisition, frame, snapshot)));
+                if (!acquisition.IsValid) return;
+                var result = adapter.TryAcquireRequestedCandidate(acquisition.Request, out var rejectedBeforeSession,
+                    panBufferOnly || resumed is not null || DirectAdapterFramesForTesting ? null
+                        : (frame, snapshot) => OfferLateFrame(acquisition, frame, snapshot));
+                acquisition.RejectedBeforeSession = rejectedBeforeSession;
+                acquisition.Store(result);
             }
             catch (Exception error) when (!AvaloniaMapPresentationAdapter.IsProcessFatal(error))
             {

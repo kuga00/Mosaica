@@ -102,13 +102,13 @@ public sealed partial class MapControl
         && ReferenceEquals(_panInteractionEpoch, pending.Epoch)
         && (pending.Inertia is { } run ? CanUseInertiaPanBuffer(run) : _activePointer is not null)
         && ReferenceEquals(_presentationAdapter, pending.Adapter) && pending.Adapter.IsInputEnabled
-        && ReferenceEquals(pending.Adapter.SnapshotForTesting, pending.Snapshot)
+        && pending.Adapter.SnapshotForTesting is { } current && pending.Snapshot.SameMapPosition(current)
         && pending.Adapter.InputSequenceForTesting == pending.Input
         && Bounds.Size == pending.Bounds && GetRenderScaling() == pending.Scale;
 
     private static bool IsSamePanSubmission(PendingPanCenter pending,
         AvaloniaMapPresentationAdapter.AcquisitionRequest request) =>
-        ReferenceEquals(pending.Snapshot, request.Snapshot)
+        pending.Snapshot.SameMapPosition(request.Snapshot)
         && pending.Generation == request.Generation && pending.Submission == request.Submission;
 
     private bool CanSubmitPendingPanCenter(PendingPanCenter pending) =>
@@ -161,7 +161,7 @@ public sealed partial class MapControl
                     IsCurrentPanCenterContext(pending) && CanSubmitPendingPanCenter(pending)
                     && pending.Adapter.GetAcquisitionRequest() is { } live
                     && live.Generation == request.Generation && live.Submission == request.Submission
-                    && ReferenceEquals(live.Snapshot, request.Snapshot))
+                    && live.Snapshot.SameMapPosition(request.Snapshot))
                 && CanUseInertiaPanBuffer(run))
             {
                 run.BufferGeneration = pending.Adapter.PanBufferGeneration;

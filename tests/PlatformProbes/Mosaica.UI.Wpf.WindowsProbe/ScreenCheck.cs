@@ -397,7 +397,8 @@ internal sealed class ScreenCheck : IDisposable
             screen.Save(PathFor(test + "-retained.png"), ImageFormat.Png);
             if (waiting == 0) throw new InvalidOperationException("No blocked tiles");
             if (!Near(actual, expected)) throw new InvalidOperationException("Retained marker displacement mismatch");
-            if (color != 0xffffff) throw new InvalidOperationException("Retained image band not white");
+            if (color != 0xe0f1fa)
+                throw new InvalidOperationException($"Retained image band RGB 0x{color:x6} does not match the style background 0xe0f1fa");
             tiles.Resume();
         }
 

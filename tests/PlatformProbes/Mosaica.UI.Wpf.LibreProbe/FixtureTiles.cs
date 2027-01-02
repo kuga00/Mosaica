@@ -29,9 +29,16 @@ internal sealed class FixtureTiles : HttpMessageHandler
     // Two self-contained MVT polygons in a 4096-unit tile: an L shape and a center diamond.
     private static readonly byte[] Tile = Convert.FromHexString("1A270A046C616E64121A18032216099003D2012AB4290000EA1CD31B0000B817DF0D000F28802078021A260A066D61726B6572121718032213098020E01C1AA003A0039F03A0039F039F030F2880207802");
 
-    internal static MapStyle Style(HttpClient client, bool translucent = false) => MapStyle.Parse(
-        translucent ? Json.Replace("\"background-color\":", "\"background-opacity\":0.5,\"background-color\":", StringComparison.Ordinal) : Json,
-        new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client });
+    private const string BackgroundLayer = """{"id":"water","type":"background","paint":{"background-color":"#e0f1fa"}},""";
+
+    internal static MapStyle Style(HttpClient client, bool translucent = false, string? background = "#e0f1fa")
+    {
+        var json = background is null ? Json.Replace(BackgroundLayer, "", StringComparison.Ordinal)
+            : Json.Replace("#e0f1fa", background, StringComparison.Ordinal);
+        if (translucent)
+            json = json.Replace("\"background-color\":", "\"background-opacity\":0.5,\"background-color\":", StringComparison.Ordinal);
+        return MapStyle.Parse(json, new Uri("https://fixture.invalid/style.json"), new MapStyleLoadOptions { HttpClient = client });
+    }
 
     private TaskCompletionSource? gate;
     private int waiting;

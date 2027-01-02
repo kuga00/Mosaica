@@ -7,6 +7,7 @@ using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
 using Mosaica.Rendering.Skia;
+using Mosaica.Style;
 using SkiaSharp;
 using MapFrameInvalidatedEventArgs = Mosaica.Control.MapFrameInvalidatedEventArgs;
 
@@ -333,7 +334,8 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
                 frame.Render(target);
                 using var pixels = target.OwnedSurface!.PeekPixels();
                 return new RenderedMap(MapBitmap.Freeze(pixels, scale * 96, scale * 96), request.Content,
-                    request.Range, frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence, frame.IsComplete);
+                    request.Range, frame.Generation, frame.SubmissionRevision, frame.InvalidationSequence, frame.IsComplete,
+                    BackgroundPaint.GetOpaqueFill(frame.Backgrounds));
             }
         }
         finally
@@ -388,7 +390,7 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
         _fillSequence = null;
         var transform = ImageTransform(image.Range.Draw, viewport);
         _displayedViewport = viewport;
-        _view.PresentBitmap(image.Bitmap, transform);
+        _view.PresentBitmap(image.Bitmap, transform, image.OpaqueBackground);
         ReportPresented(snapshot, IsCurrentComplete(image, viewport), image.Sequence);
     }
 
@@ -487,5 +489,5 @@ internal sealed class WpfMapAdapter : IMapPresentationAdapter, IMapWheelStepInpu
     private sealed record Submission(ViewportSnapshot Visible, ViewportSnapshot Draw);
     private sealed record RenderRequest(MapContent Content, Submission Range, long Generation, long Submission, long Sequence);
     private sealed record RenderedMap(BitmapSource Bitmap, MapContent Content, Submission Range,
-        long Generation, long Submission, long Sequence, bool Complete);
+        long Generation, long Submission, long Sequence, bool Complete, StyleColor? OpaqueBackground);
 }

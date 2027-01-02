@@ -8,11 +8,13 @@ using Mosaica.Control;
 using Mosaica.Core;
 using Mosaica.Hosting.Skia;
 using Mosaica.Rendering;
+using Mosaica.Style;
 
 namespace Mosaica.UI.Wpf;
 
 internal sealed partial class WpfMap : Grid, IAsyncDisposable
 {
+    private readonly Border _mapBackground = new() { IsHitTestVisible = false, Background = Brushes.Transparent };
     private readonly MapBitmap _bitmap = new();
     private readonly TextBlock _attribution = new()
     {
@@ -36,13 +38,15 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     private WpfMap(OwnedMapContent content, MapCamera camera, double width, double height)
     {
         _content = content;
-        Background = Brushes.White;
+        // Keep uncovered areas hit-testable before the first bitmap arrives.
+        Background = Brushes.Transparent;
         ClipToBounds = true;
+        Children.Add(_mapBackground);
         Children.Add(_bitmap);
-        Children.Add(_attribution);
         var viewport = new MapViewport(width, height, 1);
         _adapter = new WpfMapAdapter(this, camera, viewport);
-        Children.Insert(1, _adapter.OverlayVisual);
+        Children.Add(_adapter.OverlayVisual);
+        Children.Add(_attribution);
         _model = new MapModel(_adapter, camera, viewport);
         _model.BindOwnedOverlays(_adapter.PrepareOverlays, HitTestDisplayedOverlays);
         _model.PresentationFaulted += (_, args) => ReportFault(args.Exception);
@@ -125,7 +129,30 @@ internal sealed partial class WpfMap : Grid, IAsyncDisposable
     internal void FillBlank(BitmapSource bitmap, Rect bounds, Matrix transform) =>
         _bitmap.FillBlank(bitmap, bounds, transform);
     internal void ClearFill() => _bitmap.ClearFill();
-    internal void PresentBitmap(BitmapSource bitmap, Matrix transform) => _bitmap.Present(bitmap, transform);
+    internal void PresentBitmap(BitmapSource bitmap, Matrix transform, StyleColor? opaqueBackground)
+    {
+        if (opaqueBackground is { } paint)
+        {
+            var color = Color.FromRgb(paint.R, paint.G, paint.B);
+            if (_mapBackground.Background is not SolidColorBrush brush || brush.Color != color)
+            {
+                var replacement = new SolidColorBrush(color);
+                replacement.Freeze();
+                SetMapBackground(replacement);
+            }
+        }
+        else if (!ReferenceEquals(_mapBackground.Background, Brushes.Transparent))
+        {
+            SetMapBackground(Brushes.Transparent);
+        }
+        _bitmap.Present(bitmap, transform);
+    }
+
+    private void SetMapBackground(Brush brush)
+    {
+        _mapBackground.Background = brush;
+        MapBitmap.InvalidateAndTransform(_mapBackground, Matrix.Identity);
+    }
 
     internal void SetAttribution(string text)
     {

@@ -131,7 +131,7 @@ internal sealed partial class TouchCheck : IDisposable
 
         _map.UpdateLayout();
         var target = new RenderTargetBitmap(width, (int)_map.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-        target.Render(_map);
+        target.Render((Visual)_window.Content);
         target.CopyPixels(new Int32Rect(0, row, width, 1), pixels, width * sizeof(uint), 0);
         for (int i = 0; i < pixels.Length; i++) pixels[i] &= 0xffffff;
         return pixels;

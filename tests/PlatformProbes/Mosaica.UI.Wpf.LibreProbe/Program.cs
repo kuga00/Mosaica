@@ -3,6 +3,8 @@ using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Mosaica.Control;
 using Mosaica.Core;
@@ -30,6 +32,7 @@ internal static class Program
         var touchCase = args is ["--touch-check", var scenario] ? scenario : null;
         var clickCase = args is ["--click-check", var click] ? click : null;
         var overlayCase = args is ["--overlay-check", var overlay] ? overlay : null;
+        var backgroundCase = args is ["--background-check", var background] ? background : null;
 #if WINDOWS_PROBE
         if (args is ["--check", ..]) return ScreenCheck.Suite(args);
         using var check = args is ["--case", var path, var test] ? new ScreenCheck(path, test) : null;
@@ -37,6 +40,8 @@ internal static class Program
 #else
         if (args is ["--check"]) return TouchCheck.RunOverlaySuite();
 #endif
+        bool interactive = evidence is null && touchCase is null && overlayCase is null
+            && clickCase is null && backgroundCase is null;
         var uri = args switch
         {
             ["--style", var url] => new Uri(url),
@@ -56,10 +61,8 @@ internal static class Program
             Left = 40,
             Top = 40,
             WindowStartupLocation = WindowStartupLocation.Manual,
-            WindowStyle = evidence is null && touchCase is null && overlayCase is null && clickCase is null
-                ? WindowStyle.SingleBorderWindow : WindowStyle.None,
-            ResizeMode = evidence is null && touchCase is null && overlayCase is null && clickCase is null
-                ? ResizeMode.CanResize : ResizeMode.NoResize,
+            WindowStyle = interactive ? WindowStyle.SingleBorderWindow : WindowStyle.None,
+            ResizeMode = interactive ? ResizeMode.CanResize : ResizeMode.NoResize,
         };
 
         WpfMap? map = null;
@@ -120,7 +123,10 @@ internal static class Program
 
         async Task RunAsync()
         {
-            var style = uri is null ? FixtureTiles.Style(client, translucent: touchCase == "partial-fill" || overlayCase == "motion" || clickCase == "fill")
+            var style = uri is null ? FixtureTiles.Style(client,
+                translucent: touchCase == "partial-fill" || overlayCase is "motion" or "fill-edits"
+                    || clickCase == "fill" || backgroundCase == "translucent",
+                background: backgroundCase == "none" ? null : "#e0f1fa")
                 : await MapStyle.LoadAsync(uri, cancellationToken: cancellation);
             cancellation.ThrowIfCancellationRequested();
             var camera = uri is null ? new MapCamera(new LngLat(22.5, -21.943045533438177), 3)
@@ -130,15 +136,26 @@ internal static class Program
             map.FramePresented += (view, revision, sequence, width, height, complete) =>
                 Console.WriteLine($"FRAME revision={revision} sequence={sequence} complete={complete} size={width}x{height} camera={view.Center.Longitude:R},{view.Center.Latitude:R},{view.Zoom:R} attribution={map.Attribution}");
             map.Faulted += error => Console.Error.WriteLine(error);
-            window.Content = map;
+            window.Content = backgroundCase is null ? map : new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0x20, 0x40, 0x60)),
+                Child = map,
+            };
             if (markers > 0)
                 map.Map.ReplaceOverlays(OverlayExamples.Create(markers, map, Width, Height));
             if (overlayCase == "changes") tiles.Pause();
-            using var touchCheck = touchCase is null && overlayCase is null && clickCase is null ? null : new TouchCheck(window, map, cancellation);
+            using var touchCheck = touchCase is null && overlayCase is null && clickCase is null && backgroundCase is null
+                ? null : new TouchCheck(window, map, cancellation);
 #if WINDOWS_PROBE
             check?.Attach(window, map);
 #endif
             if (clickCase == "display") await touchCheck!.ClickBeforeFirstFrame();
+            if (backgroundCase is not null)
+            {
+                await touchCheck!.RunBackgroundAsync(backgroundCase, tiles, client);
+                if (!closing) window.Close();
+                return;
+            }
             await map.StartAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
             if (clickCase is not null)

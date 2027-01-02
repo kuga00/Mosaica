@@ -17,7 +17,8 @@ internal sealed partial class TouchCheck
         var overlays = RunProbeCases("overlay", ["changes", "parity-resize", "motion", "close", "progress",
             "touch-edits", "glide-edits", "fill-edits", "late-resize"]);
         var clicks = RunProbeCases("click", ["display", "fill", "mouse", "touch", "touch-double", "notify", "resize", "zoom-queue", "style"]);
-        return overlays == 0 && clicks == 0 ? 0 : 1;
+        var backgrounds = RunProbeCases("background", ["opaque", "translucent", "none", "replacement", "transform"]);
+        return overlays == 0 && clicks == 0 && backgrounds == 0 ? 0 : 1;
     }
 
     private static int RunProbeCases(string category, string[] scenarios)
